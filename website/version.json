@@ -1,0 +1,14 @@
+{
+  "version": "1.0.0",
+  "build": 202612221,
+  "releasedAt": "2026-12-22",
+  "changelog": "2-way automatic Account QR sign-in (PC to Phone & Phone to PC/TV with zero server setup), in-app live OTA + APK updater, true immersive landscape fullscreen on mobile, and cleaner Account/Profile Watch Party placement.",
+  "otaManifestPath": "live-app/ota-manifest.json",
+  "liveBundlePath": "live-app/p9tv-live-bundle.json",
+  "downloads": {
+    "windowsSetup": "downloads/P9TV-1.0.0-Windows-Setup.exe",
+    "windowsPortable": "downloads/P9TV-1.0.0-Windows-Portable.exe",
+    "androidPhone": "downloads/P9TV-Android-Phone.apk",
+    "androidTv": "downloads/P9TV-Android-TV.apk"
+  }
+}

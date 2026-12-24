@@ -1,0 +1,114 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    // Allows any authenticated non-anonymous account (Email/Password without requiring
+    // email verification) while strictly blocking anonymous QR requester sessions.
+    function isPrimaryAccountUser() {
+      return isSignedIn()
+        && request.auth.token.firebase.sign_in_provider != 'anonymous';
+    }
+
+    function isOwner(userId) {
+      return isPrimaryAccountUser() && request.auth.uid == userId;
+    }
+
+    // Allows a QR-paired device (authenticated via Anonymous Auth and explicitly approved
+    // by the account owner) to read/sync ONLY the granted account until revoked or expired.
+    function isAuthorizedPairedDevice(userId) {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/users/$(userId)/authorizedDevices/$(request.auth.uid))
+        && get(/databases/$(database)/documents/users/$(userId)/authorizedDevices/$(request.auth.uid)).data.revoked == false
+        && get(/databases/$(database)/documents/users/$(userId)/authorizedDevices/$(request.auth.uid)).data.expiresAt > request.time;
+    }
+
+    function canAccessAccountData(userId) {
+      return isOwner(userId) || isAuthorizedPairedDevice(userId);
+    }
+
+    // Account root: settings, handle, shared add-ons & activeProfileId
+    match /users/{userId} {
+      allow read, write: if canAccessAccountData(userId);
+
+      // Account profiles, watch history, continue watching, watchlist & preferences
+      match /profiles/{profileId} {
+        allow read, write: if canAccessAccountData(userId);
+      }
+
+      // Paired devices explicitly approved by the account owner via single-use QR
+      match /authorizedDevices/{deviceUid} {
+        allow read: if isOwner(userId) || (isSignedIn() && request.auth.uid == deviceUid);
+        allow create, update: if isOwner(userId)
+          && request.resource.data.deviceUid == deviceUid
+          && request.resource.data.ownerUid == userId
+          && request.resource.data.revoked is bool
+          && request.resource.data.expiresAt is timestamp;
+        allow delete: if isOwner(userId) || (isSignedIn() && request.auth.uid == deviceUid);
+      }
+    }
+
+    // Single-use, short-lived, requester-bound QR login sessions (no passwords or tokens stored)
+    match /qrSessions/{sessionId} {
+      // Only authenticated (anonymous or signed-in) caller bound as requesterUid can create a pending session
+      allow create: if isSignedIn()
+        && request.resource.data.sessionId == sessionId
+        && request.resource.data.requesterUid == request.auth.uid
+        && request.resource.data.status == 'pending'
+        && request.resource.data.nonceHash is string
+        && request.resource.data.expiresAt is timestamp
+        && request.resource.data.expiresAt <= request.time + duration.value(180, 's')
+        && request.resource.data.approvedByUid == null;
+
+      // Only the requesting device or a signed-in primary user (scanning QR to approve/reject) can read
+      allow get: if isSignedIn()
+        && (resource == null || resource.data.requesterUid == request.auth.uid || isPrimaryAccountUser());
+      allow list: if false;
+
+      // Strict single-use state machine:
+      // 1) Requester can cancel while still pending
+      // 2) Signed-in primary user can approve OR reject ONCE while pending and unexpired
+      // 3) Requester can consume ONCE after approved (prevents replay attacks)
+      allow update: if isSignedIn() && (
+        (
+          resource.data.requesterUid == request.auth.uid
+          && resource.data.status == 'pending'
+          && request.resource.data.status == 'cancelled'
+          && request.resource.data.requesterUid == resource.data.requesterUid
+          && request.resource.data.nonceHash == resource.data.nonceHash
+        )
+        ||
+        (
+          isPrimaryAccountUser()
+          && request.auth.uid != resource.data.requesterUid
+          && resource.data.status == 'pending'
+          && request.time < resource.data.expiresAt
+          && (request.resource.data.status == 'approved' || request.resource.data.status == 'rejected')
+          && request.resource.data.approvedByUid == request.auth.uid
+          && request.resource.data.requesterUid == resource.data.requesterUid
+          && request.resource.data.nonceHash == resource.data.nonceHash
+          && request.resource.data.sessionId == resource.data.sessionId
+        )
+        ||
+        (
+          resource.data.requesterUid == request.auth.uid
+          && resource.data.status == 'approved'
+          && request.resource.data.status == 'consumed'
+          && request.resource.data.approvedByUid == resource.data.approvedByUid
+          && request.resource.data.requesterUid == resource.data.requesterUid
+        )
+      );
+
+      allow delete: if isSignedIn() && resource.data.requesterUid == request.auth.uid;
+    }
+
+    // Deny everything else by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

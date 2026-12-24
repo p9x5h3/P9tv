@@ -1,0 +1,47 @@
+# Dependencies & build artifacts
+node_modules/
+dist/
+release/
+release-portable/
+release-portable-out/
+build/*
+!build/icon.ico
+!build/icon.png
+website/live-app/
+website/downloads/
+
+# Capacitor & Android generated artifacts
+android/.gradle/
+android/build/
+android/app/build/
+android/capacitor-cordova-android-plugins/build/
+android/app/src/main/assets/public/
+android/local.properties
+*.apk
+*.aab
+*.ap_
+*.dex
+
+# Sensitive credentials, environment secrets & keystores (NEVER COMMIT)
+.env
+.env.local
+.env.*.local
+!.env.example
+server-data/
+android/keystore.properties
+android/app/*.keystore
+android/app/*.jks
+*.keystore
+*.jks
+*.pem
+*.p12
+*.pfx
+*.key
+*service-account*.json
+*firebase-adminsdk*.json
+*credentials*.json
+
+# Logs & OS files
+*.log
+.DS_Store
+Thumbs.db

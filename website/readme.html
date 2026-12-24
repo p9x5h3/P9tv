@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>P9TV — Read Me</title>
+    <style>
+      :root {
+        --bg: #09090b;
+        --surface: #171116;
+        --accent: #e05268;
+        --text: #ffffff;
+        --muted: #a1a1aa;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        font-family: Inter, 'Segoe UI', Roboto, system-ui, sans-serif;
+        background: var(--bg);
+        color: var(--text);
+        line-height: 1.65;
+      }
+      .wrap {
+        max-width: 920px;
+        margin: 0 auto;
+        padding: 32px 20px 64px;
+      }
+      .topbar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        margin-bottom: 24px;
+        flex-wrap: wrap;
+      }
+      .btn {
+        display: inline-block;
+        padding: 8px 16px;
+        border-radius: 999px;
+        background: var(--surface);
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        color: #fff;
+        text-decoration: none;
+        font-size: 13px;
+        font-weight: 700;
+      }
+      .btn-primary {
+        background: var(--accent);
+        border-color: var(--accent);
+      }
+      pre {
+        background: var(--surface);
+        border: 1px solid rgba(255, 255, 255, 0.1);
+        border-radius: 20px;
+        padding: 24px;
+        white-space: pre-wrap;
+        word-break: break-word;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: 13px;
+        color: #e4e4e7;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <div class="topbar">
+        <a class="btn btn-primary" href="/">← Back to P9TV Downloads</a>
+        <a class="btn" href="/README.md" download="README.md">Download README.md</a>
+      </div>
+      <pre id="readme-content">Loading README.md...</pre>
+    </div>
+    <script>
+      fetch('/README.md')
+        .then(function (r) { return r.text(); })
+        .then(function (txt) {
+          document.getElementById('readme-content').textContent = txt;
+        })
+        .catch(function () {
+          document.getElementById('readme-content').textContent =
+            'Could not load README.md from server.';
+        });
+    </script>
+  </body>
+</html>

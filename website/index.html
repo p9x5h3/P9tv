@@ -1,0 +1,308 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>P9TV — Download</title>
+    <meta
+      name="description"
+      content="Download P9TV for Android Phone, Android TV, and Windows."
+    />
+    <style>
+      :root {
+        --bg: #09090b;
+        --surface: #171116;
+        --crimson: #6f1d32;
+        --accent: #e05268;
+        --text: #ffffff;
+        --muted: #a1a1aa;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        font-family: Inter, 'Segoe UI', Roboto, system-ui, sans-serif;
+        background: radial-gradient(circle at 50% -10%, rgba(111, 29, 50, 0.38), var(--bg) 55%);
+        color: var(--text);
+        min-height: 100vh;
+      }
+      .container {
+        max-width: 1120px;
+        margin: 0 auto;
+        padding: 32px 20px 64px;
+      }
+      header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 16px;
+        margin-bottom: 48px;
+      }
+      .brand {
+        display: inline-flex;
+        align-items: center;
+        gap: 10px;
+        font-size: 24px;
+        font-weight: 900;
+        letter-spacing: -0.02em;
+      }
+      .dot {
+        width: 9px;
+        height: 9px;
+        border-radius: 50%;
+        background: var(--accent);
+      }
+      .header-actions {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        flex-wrap: wrap;
+      }
+      .pill {
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        background: var(--surface);
+        color: var(--muted);
+        padding: 8px 14px;
+        border-radius: 999px;
+        font-size: 12px;
+        font-weight: 600;
+        text-decoration: none;
+      }
+      .readme-btn {
+        border: 1px solid rgba(224, 82, 104, 0.55);
+        background: rgba(111, 29, 50, 0.45);
+        color: #fff;
+        padding: 8px 16px;
+        border-radius: 999px;
+        font-size: 12px;
+        font-weight: 700;
+        text-decoration: none;
+      }
+      .readme-btn:hover {
+        background: var(--accent);
+      }
+      .hero {
+        text-align: center;
+        max-width: 720px;
+        margin: 0 auto 44px;
+      }
+      h1 {
+        font-size: clamp(32px, 5vw, 52px);
+        line-height: 1.08;
+        margin: 0 0 16px;
+        font-weight: 900;
+      }
+      .hero p {
+        color: var(--muted);
+        font-size: 16px;
+        line-height: 1.6;
+        margin: 0;
+      }
+      .grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+        gap: 20px;
+      }
+      .card {
+        background: var(--surface);
+        border: 1px solid rgba(255, 255, 255, 0.1);
+        border-radius: 24px;
+        padding: 24px;
+        display: flex;
+        flex-direction: column;
+        justify-content: space-between;
+        transition: border-color 180ms ease, transform 180ms ease;
+      }
+      .card:hover {
+        border-color: var(--accent);
+        transform: translateY(-2px);
+      }
+      .tag {
+        display: inline-block;
+        align-self: flex-start;
+        background: rgba(111, 29, 50, 0.55);
+        border: 1px solid rgba(224, 82, 104, 0.4);
+        color: #fff;
+        font-size: 11px;
+        font-weight: 700;
+        text-transform: uppercase;
+        letter-spacing: 0.08em;
+        padding: 4px 10px;
+        border-radius: 8px;
+        margin-bottom: 14px;
+      }
+      h2 {
+        margin: 0 0 8px;
+        font-size: 22px;
+      }
+      .desc {
+        color: var(--muted);
+        font-size: 14px;
+        line-height: 1.55;
+        margin: 0 0 20px;
+      }
+      .btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 8px;
+        width: 100%;
+        text-decoration: none;
+        background: var(--accent);
+        color: #fff;
+        font-weight: 700;
+        font-size: 14px;
+        padding: 13px 18px;
+        border-radius: 14px;
+        box-shadow: 0 10px 30px -10px rgba(224, 82, 104, 0.55);
+      }
+      .btn:hover {
+        filter: brightness(1.08);
+      }
+      .meta {
+        margin-top: 10px;
+        font-size: 12px;
+        color: var(--muted);
+      }
+      .short-link {
+        margin-top: 6px;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 11px;
+        color: #e4e4e7;
+        word-break: break-all;
+      }
+      .notice {
+        margin-top: 32px;
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        background: rgba(23, 17, 22, 0.85);
+        border-radius: 20px;
+        padding: 20px 24px;
+        font-size: 13px;
+        line-height: 1.6;
+        color: var(--muted);
+      }
+      .notice strong {
+        color: #fff;
+      }
+      .footer {
+        margin-top: 40px;
+        border-top: 1px solid rgba(255, 255, 255, 0.08);
+        padding-top: 24px;
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: space-between;
+        gap: 12px;
+        color: var(--muted);
+        font-size: 13px;
+      }
+      .footer a {
+        color: var(--accent);
+        text-decoration: none;
+        font-weight: 600;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="container">
+      <header>
+        <div class="brand">
+          <span>P9TV</span>
+          <span class="dot"></span>
+        </div>
+        <div class="header-actions">
+          <a class="readme-btn" href="/readme">Read Me</a>
+          <a class="pill" href="/README.md">README.md (Raw)</a>
+          <span class="pill">v1.0.0 • Official Portal</span>
+        </div>
+      </header>
+
+      <section class="hero">
+        <h1>P9TV Downloads &amp; Sync</h1>
+        <p>
+          One account across Windows, Android Phone, and Android TV. Signed release APKs,
+          in-app OTA updates, 9 languages, trailers without login, and security-first add-ons.
+        </p>
+      </section>
+
+      <section class="grid">
+        <article class="card">
+          <div>
+            <span class="tag">Android Phone</span>
+            <h2>Android APK</h2>
+            <p class="desc">
+              Signed release APK for Galaxy S24 Ultra and Android phones with cross-device
+              account sync and in-app live updates.
+            </p>
+          </div>
+          <div>
+            <a class="btn" href="/p9tv-phone.apk" download="P9TV-Phone.apk">
+              Download Phone APK
+            </a>
+            <div class="meta">Package: com.p9tv.app • Signed Release</div>
+            <div class="short-link">Link: /p9tv-phone.apk</div>
+          </div>
+        </article>
+
+        <article class="card">
+          <div>
+            <span class="tag">Android TV</span>
+            <h2>Android TV APK</h2>
+            <p class="desc">
+              Dedicated Leanback launcher signed release APK with D-pad focus rings and
+              cross-device account sync.
+            </p>
+          </div>
+          <div>
+            <a class="btn" href="/p9tv-tv.apk" download="P9TV-TV.apk">
+              Download TV APK
+            </a>
+            <div class="meta">Package: com.p9tv.tv • Signed Release</div>
+            <div class="short-link">Link: /p9tv-tv.apk</div>
+          </div>
+        </article>
+
+        <article class="card">
+          <div>
+            <span class="tag">Windows 10 / 11</span>
+            <h2>Windows (.exe)</h2>
+            <p class="desc">
+              Native x64 desktop application with cross-device account sync, trailers, and
+              automatic in-app OTA updater.
+            </p>
+          </div>
+          <div>
+            <a class="btn" href="/p9tv-windows-setup.exe" download="P9TV-Windows-Setup.exe">
+              Download Windows Setup
+            </a>
+            <div class="meta">
+              Also available:
+              <a href="/p9tv-windows-portable.exe" style="color:#E05268;text-decoration:none;font-weight:700;">
+                Portable .exe
+              </a>
+            </div>
+            <div class="short-link">Link: /p9tv-windows-setup.exe</div>
+          </div>
+        </article>
+      </section>
+
+      <section class="notice">
+        <strong>About Google Play Protect &amp; Windows SmartScreen:</strong>
+        These Android APKs are signed with a persistent P9TV release keystore (not debug keys),
+        and Play Store <code>.aab</code> bundles are also built in <code>release/</code>.
+        However, Google Play Protect only removes its "Unrecognized developer" prompt automatically
+        after you publish the signed <code>.aab</code> on <strong>Google Play Console</strong>
+        (<a href="https://play.google.com/console" style="color:#E05268;">play.google.com/console</a>).
+        When sideloading directly before publishing to Play Store, tap
+        <strong>More details → Install anyway</strong>. See the <a href="/readme" style="color:#E05268;font-weight:700;">Read Me</a> for full GitHub &amp; Play Store steps.
+      </section>
+
+      <footer class="footer">
+        <span>P9TV • Simple Links: /p9tv-phone.apk • /p9tv-tv.apk • /p9tv-windows-setup.exe</span>
+        <span>
+          <a href="/readme">Read Me</a> &nbsp;•&nbsp;
+          <a href="/README.md">README.md</a>
+        </span>
+      </footer>
+    </div>
+  </body>
+</html>

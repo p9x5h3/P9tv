@@ -1,0 +1,1026 @@
+import { Capacitor } from '@capacitor/core';
+import type {
+  AddonInstallation,
+  AddonManifest,
+  AddonPermission,
+  MediaType,
+  PluginRepository,
+  RepoPluginEntry,
+  StreamSource,
+  SubtitleTrack,
+} from '../types';
+
+export interface AddonValidationResult {
+  valid: boolean;
+  errors: string[];
+  warnings: string[];
+  manifest?: AddonManifest;
+}
+
+const ALLOWED_PERMISSIONS: ReadonlySet<AddonPermission> = new Set([
+  'catalog',
+  'metadata',
+  'subtitles',
+  'streams',
+]);
+
+const ALLOWED_MEDIA_TYPES: ReadonlySet<MediaType> = new Set(['movie', 'tv']);
+
+const VERIFIED_PUBLISHERS: ReadonlySet<string> = new Set([
+  'P9TV Core Media',
+  'Internet Archive Open Media',
+  'OpenSubtitles Community Standard',
+]);
+
+export const BUILTIN_VERIFIED_ADDONS: AddonInstallation[] = [
+  {
+    manifest: {
+      id: 'org.p9tv.opensubs-vtt',
+      name: 'OpenVTT Subtitle Provider',
+      version: '1.0.4',
+      description:
+        'Provides synchronized WebVTT/SRT subtitle tracks across multiple languages without external script execution.',
+      publisher: 'OpenSubtitles Community Standard',
+      verifiedPublisher: true,
+      manifestUrl: 'https://opensubtitles-v3.strem.io/manifest.json',
+      permissions: ['subtitles'],
+      types: ['movie', 'tv'],
+      catalogCount: 42,
+    },
+    enabled: true,
+    grantedPermissions: ['subtitles'],
+    installedAt: Date.UTC(2026, 1, 2),
+    installedByProfileId: 'main',
+  },
+];
+
+/**
+ * Redacts IP addresses, auth tokens, and torrent configuration strings from display text or URLs.
+ */
+export function redactSensitiveText(input: string): string {
+  return input
+    .replace(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g, '[redacted-ip]')
+    .replace(/\b[a-fA-F0-9]{32,64}\b/g, '[protected-hash]');
+}
+
+export function redactAddonUrl(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl);
+    const segments = u.pathname.split('/').map((seg) => {
+      if (!seg || seg === 'manifest.json') return seg;
+      if (seg.length > 24 || seg.includes('=') || seg.includes('debrid') || seg.includes('realdebrid')) {
+        return '[protected-config]';
+      }
+      return seg;
+    });
+    const host = /\b(?:\d{1,3}\.){3}\d{1,3}\b/.test(u.hostname) ? '[protected-host]' : u.hostname;
+    return `${u.protocol}//${host}${segments.join('/')}`;
+  } catch {
+    return redactSensitiveText(rawUrl);
+  }
+}
+
+/**
+ * Normalizes Stremio / HTTPS manifest URLs:
+ * - Converts `stremio://host/manifest.json` -> `https://host/manifest.json`
+ * - Preserves query strings & configured path segments
+ */
+export function normalizeManifestUrl(rawUrl: string): string {
+  let trimmed = rawUrl.trim();
+  if (/^stremio:\/\//i.test(trimmed)) {
+    trimmed = trimmed.replace(/^stremio:\/\//i, 'https://');
+  }
+  return trimmed;
+}
+
+/**
+ * Security-First Add-on Validator:
+ * - Rejects arbitrary JS/APK payloads or script URLs
+ * - Enforces HTTPS for remote manifests when required
+ * - Validates strict JSON schema & semver (supports P9TV + Stremio manifest protocol)
+ * - Flags unverified publishers clearly
+ */
+export function validateAddonManifestInput(
+  rawJson: unknown,
+  manifestUrl: string,
+  options: { requireHttps: boolean; verifiedOnly: boolean }
+): AddonValidationResult {
+  const errors: string[] = [];
+  const warnings: string[] = [];
+
+  const trimmedUrl = normalizeManifestUrl(manifestUrl);
+  let parsedUrl: URL | null = null;
+  try {
+    parsedUrl = new URL(trimmedUrl);
+  } catch {
+    errors.push('Manifest URL must be a valid absolute URL (https://... or stremio://...).');
+  }
+
+  if (parsedUrl) {
+    if (options.requireHttps && parsedUrl.protocol !== 'https:') {
+      errors.push('Blocked: Remote manifests must use HTTPS (HTTP and file:// are rejected).');
+    }
+    if (parsedUrl.protocol === 'javascript:' || parsedUrl.protocol === 'data:') {
+      errors.push('Blocked: Executable or data URI schemes are strictly prohibited.');
+    }
+    if (/\.(apk|exe|bat|ps1|sh|dll|so|js|mjs|cjs)(\?|$)/i.test(parsedUrl.pathname)) {
+      errors.push('Blocked: Manifest URL cannot point to an executable binary or JavaScript bundle.');
+    }
+  }
+
+  if (!rawJson || typeof rawJson !== 'object' || Array.isArray(rawJson)) {
+    errors.push('Manifest must be a valid JSON object.');
+    return { valid: false, errors, warnings };
+  }
+
+  const obj = rawJson as Record<string, unknown>;
+
+  // Reject any code-execution fields
+  const forbiddenKeys = ['script', 'eval', 'code', 'apkUrl', 'binary', 'worker', 'bundle', 'entry'];
+  for (const key of forbiddenKeys) {
+    if (key in obj) {
+      errors.push(`Blocked: Forbidden executable field "${key}" detected in manifest.`);
+    }
+  }
+
+  const id = typeof obj.id === 'string' ? obj.id.trim() : '';
+  const name = typeof obj.name === 'string' ? obj.name.trim() : '';
+  const rawVersion = typeof obj.version === 'string' ? obj.version.trim().replace(/^v/i, '') : '1.0.0';
+  const version = /^\d+\.\d+$/.test(rawVersion) ? `${rawVersion}.0` : rawVersion;
+  const description = typeof obj.description === 'string' ? obj.description.trim() : '';
+  const publisher =
+    typeof obj.publisher === 'string' && obj.publisher.trim()
+      ? obj.publisher.trim()
+      : parsedUrl?.hostname || 'Community Stremio Add-on';
+
+  if (id.length < 2 || id.length > 140 || /[\s<>'"`]/.test(id)) {
+    errors.push('Manifest "id" must be 2-140 valid identifier characters.');
+  }
+  if (name.length < 1 || name.length > 120) {
+    errors.push('Manifest "name" must be between 1 and 120 characters.');
+  }
+  if (!/^\d+\.\d+\.\d+(-[a-zA-Z0-9.-]+)?$/.test(version)) {
+    errors.push('Manifest "version" must follow semantic versioning (e.g., 1.0.0).');
+  }
+
+  // Support both native P9TV `permissions` and standard Stremio `resources` / `catalogs`
+  const permissions: AddonPermission[] = [];
+  if (Array.isArray(obj.permissions)) {
+    for (const p of obj.permissions) {
+      if (typeof p === 'string' && ALLOWED_PERMISSIONS.has(p as AddonPermission)) {
+        if (!permissions.includes(p as AddonPermission)) {
+          permissions.push(p as AddonPermission);
+        }
+      } else {
+        errors.push(`Unsupported or unsafe permission requested: "${String(p)}".`);
+      }
+    }
+  } else {
+    const resourceMap: Record<string, AddonPermission> = {
+      catalog: 'catalog',
+      meta: 'metadata',
+      subtitles: 'subtitles',
+      stream: 'streams',
+    };
+    if (Array.isArray(obj.resources)) {
+      for (const res of obj.resources) {
+        const resName =
+          typeof res === 'string'
+            ? res
+            : res && typeof res === 'object' && typeof (res as { name?: unknown }).name === 'string'
+            ? (res as { name: string }).name
+            : '';
+        const mapped = resourceMap[resName];
+        if (mapped && !permissions.includes(mapped)) {
+          permissions.push(mapped);
+        }
+      }
+    }
+    if (Array.isArray(obj.catalogs) && obj.catalogs.length > 0 && !permissions.includes('catalog')) {
+      permissions.push('catalog');
+    }
+  }
+
+  if (permissions.length === 0) {
+    errors.push(
+      'Manifest must declare at least one valid permission (catalog, metadata, subtitles, streams) or Stremio resource.'
+    );
+  }
+
+  // Map Stremio `series` / `anime` -> `tv`
+  const rawTypes = Array.isArray(obj.types) ? obj.types : ['movie', 'tv'];
+  const types: MediaType[] = [];
+  for (const t of rawTypes) {
+    if ((t === 'series' || t === 'anime') && !types.includes('tv')) {
+      types.push('tv');
+    } else if (typeof t === 'string' && ALLOWED_MEDIA_TYPES.has(t as MediaType) && !types.includes(t as MediaType)) {
+      types.push(t as MediaType);
+    }
+  }
+  if (types.length === 0) {
+    types.push('movie', 'tv');
+  }
+
+  const verifiedPublisher = VERIFIED_PUBLISHERS.has(publisher);
+  if (!verifiedPublisher) {
+    if (options.verifiedOnly) {
+      errors.push(
+        `Blocked by policy: "${publisher}" is an unverified publisher and "Verified Publishers Only" is enabled.`
+      );
+    } else {
+      warnings.push(
+        `Unverified Publisher: "${publisher}" is not on the P9TV verified publisher list. Review requested permissions carefully.`
+      );
+    }
+  }
+
+  if (errors.length > 0) {
+    return { valid: false, errors, warnings };
+  }
+
+  const manifest: AddonManifest = {
+    id,
+    name,
+    version,
+    description: description || 'No description provided.',
+    publisher,
+    verifiedPublisher,
+    manifestUrl: trimmedUrl,
+    permissions,
+    types,
+    catalogCount:
+      typeof obj.catalogCount === 'number'
+        ? obj.catalogCount
+        : Array.isArray(obj.catalogs)
+        ? obj.catalogs.length
+        : undefined,
+  };
+
+  return { valid: true, errors, warnings, manifest };
+}
+
+/**
+ * Fetches and validates an HTTPS JSON manifest safely (no code execution).
+ * Automatically supports `stremio://` URLs and appends `/manifest.json` when omitted.
+ */
+export async function fetchAndValidateRemoteManifest(
+  manifestUrl: string,
+  options: { requireHttps: boolean; verifiedOnly: boolean }
+): Promise<AddonValidationResult> {
+  let normalized = normalizeManifestUrl(manifestUrl);
+  const preCheck = validateAddonManifestInput(
+    { id: 'precheck.tmp', name: 'Precheck', version: '1.0.0', permissions: ['catalog'], types: ['movie'] },
+    normalized,
+    { requireHttps: options.requireHttps, verifiedOnly: false }
+  );
+  if (!preCheck.valid && preCheck.errors.some((e) => e.startsWith('Blocked:') || e.includes('URL'))) {
+    return { valid: false, errors: preCheck.errors, warnings: [] };
+  }
+
+  // If user pasted a base Stremio add-on URL without manifest.json, append /manifest.json
+  try {
+    const u = new URL(normalized);
+    if (!u.pathname.endsWith('.json')) {
+      u.pathname = `${u.pathname.replace(/\/+$/, '')}/manifest.json`;
+      normalized = u.toString();
+    }
+  } catch {
+    // Already caught by preCheck
+  }
+
+  try {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 9000);
+    const res = await fetch(normalized, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      referrerPolicy: 'no-referrer',
+      credentials: 'omit',
+      signal: controller.signal,
+    });
+    clearTimeout(timeout);
+
+    if (!res.ok) {
+      return {
+        valid: false,
+        errors: [`Remote manifest returned HTTP ${res.status} ${res.statusText}.`],
+        warnings: [],
+      };
+    }
+
+    const contentType = res.headers.get('content-type') || '';
+    if (
+      contentType &&
+      !contentType.includes('json') &&
+      !contentType.includes('text/plain')
+    ) {
+      return {
+        valid: false,
+        errors: [`Rejected unexpected content-type "${contentType}". Expected application/json.`],
+        warnings: [],
+      };
+    }
+
+    const json: unknown = await res.json();
+    return validateAddonManifestInput(json, normalized, options);
+  } catch (err) {
+    return {
+      valid: false,
+      errors: [
+        `Could not fetch remote manifest (${err instanceof Error ? err.message : 'Network error'}). Check CORS or HTTPS connectivity.`,
+      ],
+      warnings: [],
+    };
+  }
+}
+
+export function resolveAuthorizedStreamsForItem(
+  _mediaTitle: string,
+  _sharedAddons: AddonInstallation[]
+): StreamSource[] {
+  return [];
+}
+
+const imdbCache = new Map<string, string>();
+
+/**
+ * Resolves an IMDb ID (`tt...`) for any movie or series via Stremio's public HTTPS Cinemeta catalog
+ * so installed Stremio add-ons work even when no TMDB API key is entered.
+ */
+export async function smartFetchText(
+  targetUrl: string,
+  timeoutMs = 10000
+): Promise<string | null> {
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const res = await fetch(targetUrl, {
+      referrerPolicy: 'no-referrer',
+      credentials: 'omit',
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+    if (res.ok) {
+      return await res.text();
+    }
+  } catch {
+    // WebView/Electron CORS block -> fall through to native HTTP bridge below
+  }
+
+  const desktop = (
+    window as unknown as {
+      p9tvDesktop?: {
+        httpRequest?: (opts: { url: string; method: string }) => Promise<{ status: number; body: string }>;
+      };
+    }
+  ).p9tvDesktop;
+  if (desktop?.httpRequest) {
+    try {
+      const res = await desktop.httpRequest({ url: targetUrl, method: 'GET' });
+      if (res.status >= 200 && res.status < 300) {
+        return res.body;
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  const capPlugin = (
+    Capacitor as unknown as {
+      Plugins?: {
+        P9Updater?: {
+          httpRequest?: (opts: { url: string; method: string }) => Promise<{ status: number; body: string }>;
+        };
+      };
+    }
+  ).Plugins?.P9Updater;
+  if (Capacitor.isNativePlatform() && capPlugin?.httpRequest) {
+    try {
+      const res = await capPlugin.httpRequest({ url: targetUrl, method: 'GET' });
+      if (res.status >= 200 && res.status < 300) {
+        return res.body;
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  return null;
+}
+
+export async function resolveImdbIdForMedia(item: {
+  title: string;
+  imdbId?: string;
+  mediaType: MediaType;
+  releaseYear?: string;
+}): Promise<string | undefined> {
+  if (item.imdbId && item.imdbId.startsWith('tt')) {
+    return item.imdbId;
+  }
+  const cacheKey = `${item.mediaType}:${item.title.toLowerCase()}:${item.releaseYear || ''}`;
+  const cached = imdbCache.get(cacheKey);
+  if (cached) return cached;
+
+  const stremioType = item.mediaType === 'tv' ? 'series' : 'movie';
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 6000);
+    const url = `https://v3-cinemeta.strem.io/catalog/${stremioType}/top/search=${encodeURIComponent(
+      item.title
+    )}.json`;
+    const res = await fetch(url, { signal: controller.signal });
+    clearTimeout(timer);
+    if (!res.ok) return undefined;
+    const data = (await res.json()) as {
+      metas?: Array<{ id?: string; name?: string; releaseInfo?: string }>;
+    };
+    const metas = data.metas || [];
+    const exact =
+      metas.find(
+        (m) =>
+          m.id?.startsWith('tt') &&
+          m.name?.toLowerCase() === item.title.toLowerCase() &&
+          (!item.releaseYear || (m.releaseInfo || '').includes(item.releaseYear))
+      ) ||
+      metas.find((m) => m.id?.startsWith('tt') && m.name?.toLowerCase() === item.title.toLowerCase()) ||
+      metas.find((m) => m.id?.startsWith('tt'));
+
+    if (exact?.id) {
+      imdbCache.set(cacheKey, exact.id);
+      return exact.id;
+    }
+  } catch {
+    // Graceful fallback if offline
+  }
+  return undefined;
+}
+
+/**
+ * Queries every enabled, stream-permitted third-party HTTPS Stremio add-on
+ * using the standard Stremio protocol: `<base>/stream/<movie|series>/<id>.json`.
+ */
+export async function fetchStremioAddonStreams(
+  item: { id: number; title: string; imdbId?: string; mediaType: MediaType; releaseYear?: string },
+  sharedAddons: AddonInstallation[],
+  seasonNumber?: number,
+  episodeNumber?: number
+): Promise<{ streams: StreamSource[]; resolvedImdbId?: string }> {
+  const thirdPartyAddons = sharedAddons.filter(
+    (a) =>
+      a.enabled &&
+      a.manifest.id !== 'org.p9tv.open-cinema' &&
+      a.manifest.id !== 'org.p9tv.archive-cinema' &&
+      a.grantedPermissions.includes('streams') &&
+      a.manifest.manifestUrl.startsWith('https://') &&
+      a.manifest.types.includes(item.mediaType)
+  );
+
+  if (thirdPartyAddons.length === 0) {
+    return { streams: [], resolvedImdbId: item.imdbId };
+  }
+
+  const resolvedImdbId = await resolveImdbIdForMedia(item);
+  const stremioType = item.mediaType === 'tv' ? 'series' : 'movie';
+  const baseId = resolvedImdbId || `tmdb:${item.id}`;
+  const stremioId =
+    item.mediaType === 'tv'
+      ? `${baseId}:${seasonNumber || 1}:${episodeNumber || 1}`
+      : baseId;
+
+  const collected: StreamSource[] = [];
+
+  await Promise.all(
+    thirdPartyAddons.map(async (addon) => {
+      try {
+        const base = addon.manifest.manifestUrl.replace(/\/manifest\.json(\?.*)?$/i, '');
+        const endpoint = `${base}/stream/${stremioType}/${encodeURIComponent(stremioId)}.json`;
+        const rawText = await smartFetchText(endpoint, 10000);
+        if (!rawText) return;
+
+        const data = JSON.parse(rawText) as { streams?: Array<Record<string, unknown>> };
+        for (const [idx, s] of (data.streams || []).entries()) {
+          const url = typeof s.url === 'string' ? s.url.trim() : '';
+          const externalUrl = typeof s.externalUrl === 'string' ? s.externalUrl.trim() : '';
+
+          const rawName = typeof s.name === 'string' ? s.name.trim() : '';
+          const rawTitle =
+            typeof s.title === 'string'
+              ? s.title.trim()
+              : typeof s.description === 'string'
+              ? s.description.trim()
+              : '';
+          const cleanLabel = redactSensitiveText(
+            [rawName, rawTitle].filter(Boolean).join(' • ').replace(/\s+/g, ' ').slice(0, 140)
+          );
+          const label = cleanLabel || `${addon.manifest.name} Stream ${idx + 1}`;
+
+          const embeddedSubs: SubtitleTrack[] = Array.isArray(s.subtitles)
+            ? (s.subtitles as Array<Record<string, unknown>>)
+                .filter((sub) => typeof sub.url === 'string' && String(sub.url).startsWith('http'))
+                .map((sub, sIdx) => {
+                  const lang = String(sub.lang || 'eng');
+                  return {
+                    id: `stream-${addon.manifest.id}-${idx}-sub-${sIdx}`,
+                    label: `${formatSubtitleLanguage(lang)} (${addon.manifest.name})`,
+                    language: lang,
+                    src: String(sub.url),
+                  };
+                })
+            : [];
+
+          const quality: StreamSource['quality'] = /4k|2160/i.test(label)
+            ? '4K HDR'
+            : /1080/i.test(label)
+            ? '1080p'
+            : /720/i.test(label)
+            ? '720p'
+            : 'Auto';
+
+          if (url.startsWith('https://') || url.startsWith('http://')) {
+            const isHls = /\.m3u8(\?|$)/i.test(url);
+            collected.push({
+              id: `${addon.manifest.id}-${idx}`,
+              label,
+              quality,
+              url,
+              streamKind: isHls ? 'hls' : 'direct',
+              mimeType: isHls ? 'application/x-mpegURL' : undefined,
+              providerName: addon.manifest.name,
+              verified: addon.manifest.verifiedPublisher,
+              subtitles: embeddedSubs.length > 0 ? embeddedSubs : undefined,
+            });
+          } else if (externalUrl.startsWith('https://')) {
+            collected.push({
+              id: `${addon.manifest.id}-ext-${idx}`,
+              label,
+              quality,
+              url: '',
+              externalUrl,
+              streamKind: 'external',
+              providerName: addon.manifest.name,
+              verified: addon.manifest.verifiedPublisher,
+              subtitles: embeddedSubs.length > 0 ? embeddedSubs : undefined,
+            });
+          }
+        }
+      } catch {
+        // Ignore individual add-on network/CORS failures gracefully
+      }
+    })
+  );
+
+  return { streams: collected, resolvedImdbId };
+}
+
+const SUBTITLE_LANG_NAMES: Record<string, string> = {
+  en: 'English',
+  eng: 'English',
+  ar: 'Arabic',
+  ara: 'Arabic',
+  es: 'Spanish',
+  spa: 'Spanish',
+  fr: 'French',
+  fre: 'French',
+  fra: 'French',
+  de: 'German',
+  ger: 'German',
+  deu: 'German',
+  ja: 'Japanese',
+  jpn: 'Japanese',
+  ko: 'Korean',
+  kor: 'Korean',
+  pt: 'Portuguese',
+  por: 'Portuguese',
+  pob: 'Portuguese (BR)',
+  it: 'Italian',
+  ita: 'Italian',
+  ru: 'Russian',
+  rus: 'Russian',
+  tr: 'Turkish',
+  tur: 'Turkish',
+  hi: 'Hindi',
+  hin: 'Hindi',
+  zh: 'Chinese',
+  chi: 'Chinese',
+  zho: 'Chinese',
+  nl: 'Dutch',
+  dut: 'Dutch',
+  pl: 'Polish',
+  pol: 'Polish',
+  sv: 'Swedish',
+  swe: 'Swedish',
+};
+
+function formatSubtitleLanguage(code: string): string {
+  const clean = code.trim().toLowerCase();
+  return SUBTITLE_LANG_NAMES[clean] || code.toUpperCase();
+}
+
+function getSubtitleEndpointBase(addon: AddonInstallation): string {
+  if (
+    addon.manifest.id === 'org.p9tv.opensubs-vtt' ||
+    addon.manifest.manifestUrl.includes('subtitles.p9tv.app')
+  ) {
+    return 'https://opensubtitles-v3.strem.io';
+  }
+  return addon.manifest.manifestUrl.replace(/\/manifest\.json(\?.*)?$/i, '');
+}
+
+/**
+ * Queries EVERY enabled add-on that has `subtitles` permission using the Stremio protocol:
+ * `<base>/subtitles/<movie|series>/<id>.json`
+ */
+export async function fetchStremioAddonSubtitles(
+  item: { id: number; title: string; imdbId?: string; mediaType: MediaType; releaseYear?: string },
+  sharedAddons: AddonInstallation[],
+  seasonNumber?: number,
+  episodeNumber?: number
+): Promise<SubtitleTrack[]> {
+  const subAddons = sharedAddons.filter(
+    (a) =>
+      a.enabled &&
+      a.grantedPermissions.includes('subtitles') &&
+      a.manifest.manifestUrl.startsWith('https://') &&
+      (a.manifest.types.length === 0 || a.manifest.types.includes(item.mediaType))
+  );
+
+  if (subAddons.length === 0) return [];
+
+  const resolvedImdbId = await resolveImdbIdForMedia(item);
+  const stremioType = item.mediaType === 'tv' ? 'series' : 'movie';
+  const baseId = resolvedImdbId || `tmdb:${item.id}`;
+  const stremioId =
+    item.mediaType === 'tv'
+      ? `${baseId}:${seasonNumber || 1}:${episodeNumber || 1}`
+      : baseId;
+
+  const collected: SubtitleTrack[] = [];
+  const seenUrls = new Set<string>();
+  const perLangCounts = new Map<string, number>();
+
+  await Promise.all(
+    subAddons.map(async (addon) => {
+      try {
+        const base = getSubtitleEndpointBase(addon);
+        const endpoint = `${base}/subtitles/${stremioType}/${encodeURIComponent(stremioId)}.json`;
+        const rawText = await smartFetchText(endpoint, 10000);
+        if (!rawText) return;
+
+        const data = JSON.parse(rawText) as { subtitles?: Array<Record<string, unknown>> };
+        for (const [idx, sub] of (data.subtitles || []).slice(0, 150).entries()) {
+          const rawUrl = typeof sub.url === 'string' ? sub.url.trim() : '';
+          if (!rawUrl.startsWith('https://') && !rawUrl.startsWith('http://')) continue;
+          if (seenUrls.has(rawUrl)) continue;
+
+          const langCode = String(sub.lang || 'eng');
+          const langName = formatSubtitleLanguage(langCode);
+          const countForLang = perLangCounts.get(langName) || 0;
+          if (countForLang >= 6) continue;
+
+          seenUrls.add(rawUrl);
+          perLangCounts.set(langName, countForLang + 1);
+
+          const fileName =
+            typeof sub.subtitleFileName === 'string'
+              ? sub.subtitleFileName
+              : typeof sub.title === 'string'
+              ? sub.title
+              : '';
+          const shortTag = fileName
+            ? fileName.replace(/\.(srt|vtt|ass|ssa)$/i, '').slice(0, 32)
+            : `#${idx + 1}`;
+
+          collected.push({
+            id: `${addon.manifest.id}-${String(sub.id || idx)}`,
+            label: `${langName} • ${addon.manifest.name} (${shortTag})`,
+            language: langCode,
+            src: rawUrl,
+          });
+        }
+      } catch {
+        // Ignore individual subtitle add-on failure
+      }
+    })
+  );
+
+  return collected;
+}
+
+function parseTimestampSeconds(ts: string): number {
+  const clean = ts.trim().replace(',', '.').split(' ')[0];
+  const parts = clean.split(':').map(Number);
+  if (parts.some((n) => Number.isNaN(n))) return NaN;
+  if (parts.length === 3) {
+    return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  }
+  if (parts.length === 2) {
+    return parts[0] * 60 + parts[1];
+  }
+  return NaN;
+}
+
+function cleanSubtitleCueText(raw: string): string {
+  return raw
+    .replace(/\\N/g, '\n')
+    .replace(/<[^>]+>/g, '')
+    .replace(/\{\\[^}]+\}/g, '')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .trim();
+}
+
+export function parseSrtOrVttText(raw: string): Array<{ start: number; end: number; text: string }> {
+  const normalized = raw.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+
+  // Support ASS/SSA Dialogue lines if an add-on serves .ass subtitles
+  if (/^\s*Dialogue\s*:/im.test(normalized)) {
+    const assCues: Array<{ start: number; end: number; text: string }> = [];
+    for (const line of normalized.split('\n')) {
+      if (!line.startsWith('Dialogue:')) continue;
+      const parts = line.slice('Dialogue:'.length).split(',');
+      if (parts.length < 10) continue;
+      const start = parseTimestampSeconds(parts[1]);
+      const end = parseTimestampSeconds(parts[2]);
+      const text = cleanSubtitleCueText(parts.slice(9).join(','));
+      if (!Number.isNaN(start) && !Number.isNaN(end) && text) {
+        assCues.push({ start, end, text });
+      }
+    }
+    if (assCues.length > 0) return assCues;
+  }
+
+  const blocks = normalized.split(/\n{2,}/);
+  const cues: Array<{ start: number; end: number; text: string }> = [];
+
+  for (const block of blocks) {
+    const lines = block
+      .split('\n')
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (lines.length === 0) continue;
+
+    const timeIdx = lines.findIndex((l) => l.includes('-->'));
+    if (timeIdx === -1) continue;
+
+    const [startRaw, endRaw] = lines[timeIdx].split('-->');
+    const start = parseTimestampSeconds(startRaw || '');
+    const end = parseTimestampSeconds(endRaw || '');
+    if (Number.isNaN(start) || Number.isNaN(end)) continue;
+
+    const text = cleanSubtitleCueText(lines.slice(timeIdx + 1).join('\n'));
+    if (text) {
+      cues.push({ start, end, text });
+    }
+  }
+
+  return cues;
+}
+
+export async function fetchAndParseSubtitleCues(
+  srcUrl: string
+): Promise<Array<{ start: number; end: number; text: string }>> {
+  const text = await smartFetchText(srcUrl, 12000);
+  if (!text) return [];
+  return parseSrtOrVttText(text);
+}
+
+/**
+ * Fetches & safely parses any HTTPS plugin repository URL (Stremio / Nuvio JSON index,
+ * GitHub raw JSON list, array of manifests, or `{ addons/plugins/manifests: [...] }`).
+ * Strictly blocks arbitrary executable JS/APK payloads and enforces HTTPS when configured.
+ */
+export async function fetchPluginRepository(
+  rawUrl: string,
+  options: { requireHttps: boolean }
+): Promise<{ ok: boolean; error?: string; repository?: PluginRepository }> {
+  const normalized = normalizeManifestUrl(rawUrl);
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(normalized);
+  } catch {
+    return { ok: false, error: 'Repository URL must be a valid https:// JSON address.' };
+  }
+
+  if (options.requireHttps && parsedUrl.protocol !== 'https:') {
+    return { ok: false, error: 'Blocked: Plugin repository URLs must use HTTPS.' };
+  }
+  if (/\.(apk|exe|bat|ps1|sh|dll|so|js|mjs|cjs)(\?|$)/i.test(parsedUrl.pathname)) {
+    return { ok: false, error: 'Blocked: Repository URL cannot point to executable scripts or binaries.' };
+  }
+
+  const candidateUrls = [normalized];
+  if (!parsedUrl.pathname.endsWith('.json')) {
+    const u1 = new URL(normalized);
+    u1.pathname = `${u1.pathname.replace(/\/+$/, '')}/repo.json`;
+    const u2 = new URL(normalized);
+    u2.pathname = `${u2.pathname.replace(/\/+$/, '')}/plugins.json`;
+    const u3 = new URL(normalized);
+    u3.pathname = `${u3.pathname.replace(/\/+$/, '')}/manifest.json`;
+    candidateUrls.push(u1.toString(), u2.toString(), u3.toString());
+  }
+
+  let fetchedJson: unknown = null;
+  let resolvedUrl = normalized;
+  let lastError = 'Could not fetch repository JSON.';
+
+  for (const url of candidateUrls) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 9000);
+      const res = await fetch(url, {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+        referrerPolicy: 'no-referrer',
+        credentials: 'omit',
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+      if (!res.ok) {
+        lastError = `HTTP ${res.status} ${res.statusText}`;
+        continue;
+      }
+      fetchedJson = await res.json();
+      resolvedUrl = url;
+      break;
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : 'Network or CORS error';
+    }
+  }
+
+  if (!fetchedJson) {
+    return { ok: false, error: `Repository load failed (${lastError}).` };
+  }
+
+  const extractArray = (data: unknown): Array<Record<string, unknown>> => {
+    if (Array.isArray(data)) {
+      return data.filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object'));
+    }
+    if (!data || typeof data !== 'object') return [];
+    const obj = data as Record<string, unknown>;
+    const listKeys = ['plugins', 'addons', 'manifests', 'items', 'scrapers', 'extensions'];
+    for (const k of listKeys) {
+      const val = obj[k];
+      if (Array.isArray(val)) {
+        return val.filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object'));
+      }
+    }
+    if (typeof obj.id === 'string' && typeof obj.name === 'string') {
+      return [obj];
+    }
+    return [];
+  };
+
+  const rawEntries = extractArray(fetchedJson);
+  const plugins: RepoPluginEntry[] = [];
+  const seenUrls = new Set<string>();
+
+  for (const [idx, entry] of rawEntries.entries()) {
+    const manifestObj =
+      entry.manifest && typeof entry.manifest === 'object'
+        ? (entry.manifest as Record<string, unknown>)
+        : entry;
+    const rawManifestUrl =
+      (typeof entry.transportUrl === 'string' && entry.transportUrl) ||
+      (typeof entry.manifestUrl === 'string' && entry.manifestUrl) ||
+      (typeof entry.url === 'string' && entry.url) ||
+      (typeof entry.manifest === 'string' && entry.manifest) ||
+      (typeof manifestObj.manifestUrl === 'string' && manifestObj.manifestUrl) ||
+      (rawEntries.length === 1 ? resolvedUrl : '');
+
+    if (!rawManifestUrl) continue;
+    const candidateManifestUrl = normalizeManifestUrl(rawManifestUrl);
+    let absUrl: string;
+    try {
+      absUrl = new URL(candidateManifestUrl, resolvedUrl).toString();
+    } catch {
+      continue;
+    }
+
+    if (options.requireHttps && !absUrl.startsWith('https://')) continue;
+    if (/\.(apk|exe|bat|ps1|sh|dll|so|js|mjs|cjs)(\?|$)/i.test(absUrl)) continue;
+    if (seenUrls.has(absUrl)) continue;
+    seenUrls.add(absUrl);
+
+    const id = String(manifestObj.id || entry.id || `repo.plugin.${idx}`).trim();
+    const name = String(manifestObj.name || entry.name || `Plugin ${idx + 1}`).trim();
+    const version =
+      typeof manifestObj.version === 'string'
+        ? manifestObj.version
+        : typeof entry.version === 'string'
+        ? entry.version
+        : '1.0.0';
+    const description =
+      typeof manifestObj.description === 'string'
+        ? manifestObj.description
+        : typeof entry.description === 'string'
+        ? entry.description
+        : '';
+    const publisher =
+      typeof manifestObj.publisher === 'string'
+        ? manifestObj.publisher
+        : typeof entry.author === 'string'
+        ? entry.author
+        : parsedUrl.hostname;
+
+    plugins.push({
+      id,
+      name,
+      version,
+      description,
+      manifestUrl: absUrl,
+      publisher,
+    });
+  }
+
+  if (plugins.length === 0) {
+    return {
+      ok: false,
+      error:
+        'No valid HTTPS add-on manifests found inside this repository JSON (or only executable/non-HTTPS links were present).',
+    };
+  }
+
+  const rootObj =
+    fetchedJson && typeof fetchedJson === 'object' && !Array.isArray(fetchedJson)
+      ? (fetchedJson as Record<string, unknown>)
+      : {};
+  const repoName =
+    (typeof rootObj.name === 'string' && rootObj.name.trim()) ||
+    parsedUrl.hostname ||
+    'Plugin Repository';
+  const repoDesc =
+    typeof rootObj.description === 'string' && rootObj.description.trim()
+      ? rootObj.description.trim()
+      : `${plugins.length} plugin manifest${plugins.length === 1 ? '' : 's'} available`;
+
+  return {
+    ok: true,
+    repository: {
+      id: `repo-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      name: repoName,
+      url: resolvedUrl,
+      description: repoDesc,
+      addedAt: Date.now(),
+      lastSyncedAt: Date.now(),
+      plugins,
+    },
+  };
+}
+
+export interface CrossDeviceSyncPayload {
+  v: 1;
+  addons: AddonInstallation[];
+  repositories: PluginRepository[];
+  appLanguage?: string;
+  tmdbApiKey?: string;
+}
+
+export function encodeCrossDeviceSyncCode(payload: CrossDeviceSyncPayload): string {
+  const json = JSON.stringify(payload);
+  const bytes = new TextEncoder().encode(json);
+  let binary = '';
+  for (const b of bytes) {
+    binary += String.fromCharCode(b);
+  }
+  return `P9TV-SYNC:${btoa(binary)}`;
+}
+
+export function decodeCrossDeviceSyncCode(raw: string): {
+  ok: boolean;
+  error?: string;
+  payload?: CrossDeviceSyncPayload;
+} {
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: false, error: 'Paste a P9TV sync code or JSON bundle.' };
+  try {
+    let jsonText = trimmed;
+    if (trimmed.startsWith('P9TV-SYNC:')) {
+      const b64 = trimmed.slice('P9TV-SYNC:'.length).trim();
+      const binary = atob(b64);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) {
+        bytes[i] = binary.charCodeAt(i);
+      }
+      jsonText = new TextDecoder().decode(bytes);
+    }
+    const parsed = JSON.parse(jsonText) as Partial<CrossDeviceSyncPayload>;
+    if (!parsed || typeof parsed !== 'object') {
+      return { ok: false, error: 'Invalid sync bundle format.' };
+    }
+    return {
+      ok: true,
+      payload: {
+        v: 1,
+        addons: Array.isArray(parsed.addons) ? parsed.addons : [],
+        repositories: Array.isArray(parsed.repositories) ? parsed.repositories : [],
+        appLanguage: typeof parsed.appLanguage === 'string' ? parsed.appLanguage : undefined,
+        tmdbApiKey: typeof parsed.tmdbApiKey === 'string' ? parsed.tmdbApiKey : undefined,
+      },
+    };
+  } catch {
+    return { ok: false, error: 'Invalid or corrupted P9TV sync code.' };
+  }
+}

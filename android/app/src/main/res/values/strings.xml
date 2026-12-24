@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">P9TV</string>
+    <string name="title_activity_main">P9TV</string>
+    <string name="package_name">com.p9tv.app</string>
+    <string name="custom_url_scheme">com.p9tv.app</string>
+</resources>
