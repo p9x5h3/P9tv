@@ -302,6 +302,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const ownerUidRef = useRef<string | null>(null);
   const firestoreUnsubRef = useRef<(() => void) | null>(null);
 
+  const pendingDeepLinkRef = useRef<string | null>(null);
+
   const [view, setView] = useState<AppView>({ kind: 'tab', tab: 'home' });
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [requiresStartupChoice, setRequiresStartupChoice] = useState(false);
@@ -1055,27 +1057,44 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   // Listen for incoming p9tv://qr-auth deep links across Android, Electron, and Web
   useEffect(() => {
-    const handleUri = (raw: string | null | undefined) => {
-      if (!raw) return;
+    const queueOrHandleUri = (raw: string | null | undefined) => {
+      if (!raw || !parseQrAuthUri(raw)) return;
+      if (authInitializing) {
+        pendingDeepLinkRef.current = raw;
+        return;
+      }
       void submitQrUriInput(raw).then((res) => {
         if (res.ok) {
           setQrScannerOpen(false);
+        } else if (res.error) {
+          pushToast({
+            title: 'QR Sign-In Notice',
+            description: res.error,
+            variant: 'warning',
+          });
         }
       });
     };
 
+    // Process any queued deep link once Firebase Auth session restoration finishes
+    if (!authInitializing && pendingDeepLinkRef.current) {
+      const queued = pendingDeepLinkRef.current;
+      pendingDeepLinkRef.current = null;
+      queueOrHandleUri(queued);
+    }
+
     if (typeof window !== 'undefined' && window.location.search) {
       const sp = new URLSearchParams(window.location.search);
       const qrParam = sp.get('qr');
-      if (qrParam) handleUri(qrParam);
+      if (qrParam) queueOrHandleUri(qrParam);
       if (sp.get('s') && sp.get('n')) {
-        handleUri(window.location.href);
+        queueOrHandleUri(window.location.href);
       }
     }
 
     const onCustomDeepLink = (evt: Event) => {
       const detail = (evt as CustomEvent<string>).detail;
-      handleUri(detail);
+      queueOrHandleUri(detail);
     };
     window.addEventListener('p9tv-deeplink', onCustomDeepLink);
 
@@ -1087,7 +1106,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     if (Capacitor.isNativePlatform() && capUpdater?.consumePendingDeepLink) {
       void capUpdater
         .consumePendingDeepLink()
-        .then((res) => handleUri(res?.url))
+        .then((res) => queueOrHandleUri(res?.url))
         .catch(() => undefined);
     }
 
@@ -1102,16 +1121,16 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     if (desktop?.consumeDeepLink) {
       void desktop
         .consumeDeepLink()
-        .then((url) => handleUri(url))
+        .then((url) => queueOrHandleUri(url))
         .catch(() => undefined);
     }
-    const offDesktopDeepLink = desktop?.onDeepLink?.((url) => handleUri(url));
+    const offDesktopDeepLink = desktop?.onDeepLink?.((url) => queueOrHandleUri(url));
 
     return () => {
       window.removeEventListener('p9tv-deeplink', onCustomDeepLink);
       offDesktopDeepLink?.();
     };
-  }, [submitQrUriInput]);
+  }, [authInitializing, pushToast, submitQrUriInput]);
 
   const logout = useCallback(async () => {
     firestoreUnsubRef.current?.();
