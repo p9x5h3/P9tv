@@ -22,6 +22,7 @@ import {
   getFirestore,
   serverTimestamp,
   setDoc,
+  terminate,
   updateDoc,
   writeBatch,
 } from 'firebase/firestore';
@@ -68,11 +69,14 @@ const config = {
 console.log(`Connecting live to Firebase project: ${config.projectId}...`);
 const primaryApp = initializeApp(config, 'smoke-primary');
 const secondDeviceApp = initializeApp(config, 'smoke-second-device');
+const thirdDeviceApp = initializeApp(config, 'smoke-third-device');
 
 const auth1 = getAuth(primaryApp);
 const db1 = getFirestore(primaryApp);
 const auth2 = getAuth(secondDeviceApp);
-const db2 = getFirestore(secondDeviceApp);
+let db2 = getFirestore(secondDeviceApp);
+const auth3 = getAuth(thirdDeviceApp);
+const db3 = getFirestore(thirdDeviceApp);
 
 const emailA = `p9tv.smoke.a.${Date.now()}@example.com`;
 const emailB = `p9tv.smoke.b.${Date.now()}@example.com`;
@@ -83,7 +87,10 @@ const results = [];
 let userA = null;
 let userB = null;
 let anonRequester = null;
+let anonTvRequester = null;
 let qrSessionId = '';
+let qrTvSessionId = '';
+let expiredSessionId = '';
 
 let currentStep = 'init';
 try {
@@ -154,14 +161,67 @@ try {
   }
   results.push('PASS data isolation: User B blocked from reading User A private profile');
 
-  // 6. Full QR Pairing Live Test (Device 2 Anonymous requester -> Account A owner approves -> Device 2 reads paired profile)
+  // 6. Full QR Pairing Live Test (Windows PC + Android TV + Unapproved + Expired + Replay + Revoke)
   currentStep = 'qr-anon-signin';
   await deleteUser(userB).catch(() => undefined);
   userB = null;
   await signOut(auth2).catch(() => undefined);
+  // Reset db2 after prior User B session so Firestore starts cleanly for the new QR device identity
+  await terminate(db2).catch(() => undefined);
+  db2 = getFirestore(secondDeviceApp);
 
   const anonCred = await signInAnonymously(auth2);
   anonRequester = anonCred.user;
+
+  // 6a. Unapproved anonymous device MUST get PERMISSION_DENIED reading Account A's root & profile
+  currentStep = 'qr-unapproved-blocked';
+  let unapprovedBlocked = false;
+  try {
+    await getDoc(doc(db2, 'users', userA.uid, 'profiles', 'profile-main'));
+  } catch (err) {
+    if (String(err?.code || '').includes('permission-denied')) {
+      unapprovedBlocked = true;
+    } else {
+      throw err;
+    }
+  }
+  if (!unapprovedBlocked) {
+    throw new Error('SECURITY FAILURE: Unapproved anonymous device read Account A profile!');
+  }
+  results.push('PASS unapproved anonymous device blocked from reading Account A data');
+
+  // 6b. Expired QR session CANNOT be approved by owner
+  currentStep = 'qr-expired-blocked';
+  expiredSessionId = crypto.randomBytes(16).toString('hex');
+  const expiredHash = crypto.createHash('sha256').update(crypto.randomBytes(24).toString('base64url')).digest('hex');
+  await setDoc(doc(db2, 'qrSessions', expiredSessionId), {
+    sessionId: expiredSessionId,
+    requesterUid: anonRequester.uid,
+    requesterDevice: 'Expired QR Device',
+    status: 'pending',
+    nonceHash: expiredHash,
+    createdAt: serverTimestamp(),
+    expiresAt: Timestamp.fromMillis(Date.now() - 5000),
+    approvedByUid: null,
+  });
+  let expiredBlocked = false;
+  try {
+    await updateDoc(doc(db1, 'qrSessions', expiredSessionId), {
+      status: 'approved',
+      approvedByUid: userA.uid,
+    });
+  } catch (err) {
+    if (String(err?.code || '').includes('permission-denied')) {
+      expiredBlocked = true;
+    } else {
+      throw err;
+    }
+  }
+  if (!expiredBlocked) {
+    throw new Error('SECURITY FAILURE: Expired QR session allowed approval!');
+  }
+  results.push('PASS expired QR session blocked from approval');
+
   qrSessionId = crypto.randomBytes(16).toString('hex');
   const nonce = crypto.randomBytes(24).toString('base64url');
   const nonceHash = crypto.createHash('sha256').update(nonce).digest('hex');
@@ -172,7 +232,7 @@ try {
   await setDoc(qrRef2, {
     sessionId: qrSessionId,
     requesterUid: anonRequester.uid,
-    requesterDevice: 'P9TV Live Smoke PC',
+    requesterDevice: 'P9TV Windows PC',
     status: 'pending',
     nonceHash,
     createdAt: serverTimestamp(),
@@ -180,7 +240,7 @@ try {
     approvedByUid: null,
   });
 
-  // Owner (Account A) inspects & approves + creates device grant atomically
+  // Owner (Account A / Android Phone) inspects & approves + creates device grant atomically
   currentStep = 'qr-owner-inspect';
   const qrRef1 = doc(db1, 'qrSessions', qrSessionId);
   const qrSnap = await getDoc(qrRef1);
@@ -192,7 +252,7 @@ try {
   batch.set(doc(db1, 'users', userA.uid, 'authorizedDevices', anonRequester.uid), {
     deviceUid: anonRequester.uid,
     ownerUid: userA.uid,
-    deviceName: 'P9TV Live Smoke PC',
+    deviceName: 'P9TV Windows PC',
     sessionId: qrSessionId,
     revoked: false,
     grantedAt: serverTimestamp(),
@@ -253,7 +313,63 @@ try {
   if (!pairedProfileSnap.exists() || pairedProfileSnap.data()?.name !== 'SmokeOwnerA') {
     throw new Error('Paired QR device could not read granted profile');
   }
-  results.push('PASS end-to-end QR pairing + device-bound Firestore profile access');
+  results.push('PASS Windows PC <-> Android Phone QR pairing + device-bound profile access');
+
+  // 7. Android <-> Android TV QR pairing (separate client identity)
+  currentStep = 'qr-android-tv-pair';
+  const anonTvCred = await signInAnonymously(auth3);
+  anonTvRequester = anonTvCred.user;
+  qrTvSessionId = crypto.randomBytes(16).toString('hex');
+  const tvNonceHash = crypto.createHash('sha256').update(crypto.randomBytes(24).toString('base64url')).digest('hex');
+  await setDoc(doc(db3, 'qrSessions', qrTvSessionId), {
+    sessionId: qrTvSessionId,
+    requesterUid: anonTvRequester.uid,
+    requesterDevice: 'P9TV Android TV',
+    status: 'pending',
+    nonceHash: tvNonceHash,
+    createdAt: serverTimestamp(),
+    expiresAt: Timestamp.fromMillis(Date.now() + 120 * 1000),
+    approvedByUid: null,
+  });
+  const tvBatch = writeBatch(db1);
+  tvBatch.set(doc(db1, 'users', userA.uid, 'authorizedDevices', anonTvRequester.uid), {
+    deviceUid: anonTvRequester.uid,
+    ownerUid: userA.uid,
+    deviceName: 'P9TV Android TV',
+    sessionId: qrTvSessionId,
+    revoked: false,
+    grantedAt: serverTimestamp(),
+    expiresAt: Timestamp.fromMillis(Date.now() + 86400 * 1000),
+  });
+  tvBatch.update(doc(db1, 'qrSessions', qrTvSessionId), {
+    status: 'approved',
+    approvedByUid: userA.uid,
+  });
+  await tvBatch.commit();
+  await updateDoc(doc(db3, 'qrSessions', qrTvSessionId), { status: 'consumed' });
+  const tvProfileSnap = await getDoc(doc(db3, 'users', userA.uid, 'profiles', 'profile-main'));
+  if (!tvProfileSnap.exists() || tvProfileSnap.data()?.name !== 'SmokeOwnerA') {
+    throw new Error('Android TV paired device could not read granted profile');
+  }
+  results.push('PASS Android Phone <-> Android TV QR pairing + device-bound profile access');
+
+  // 8. Revocation Check: Deleting authorizedDevices record immediately revokes paired device access
+  currentStep = 'qr-revoke-access';
+  await deleteDoc(doc(db1, 'users', userA.uid, 'authorizedDevices', anonTvRequester.uid));
+  let revokedBlocked = false;
+  try {
+    await getDoc(doc(db3, 'users', userA.uid, 'profiles', 'profile-second-check'));
+  } catch (err) {
+    if (String(err?.code || '').includes('permission-denied')) {
+      revokedBlocked = true;
+    } else {
+      throw err;
+    }
+  }
+  if (!revokedBlocked) {
+    throw new Error('SECURITY FAILURE: Revoked device retained Firestore access!');
+  }
+  results.push('PASS device revocation immediately blocks further profile access');
 } catch (err) {
   const code = String(err?.code || err?.message || err);
   if (code.includes('permission-denied')) {
@@ -268,9 +384,20 @@ try {
   if (qrSessionId) {
     await deleteDoc(doc(db2, 'qrSessions', qrSessionId)).catch(() => undefined);
   }
+  if (expiredSessionId) {
+    await deleteDoc(doc(db2, 'qrSessions', expiredSessionId)).catch(() => undefined);
+  }
+  if (qrTvSessionId) {
+    await deleteDoc(doc(db3, 'qrSessions', qrTvSessionId)).catch(() => undefined);
+  }
   if (userA) {
     if (anonRequester) {
       await deleteDoc(doc(db1, 'users', userA.uid, 'authorizedDevices', anonRequester.uid)).catch(
+        () => undefined
+      );
+    }
+    if (anonTvRequester) {
+      await deleteDoc(doc(db1, 'users', userA.uid, 'authorizedDevices', anonTvRequester.uid)).catch(
         () => undefined
       );
     }
@@ -283,6 +410,9 @@ try {
   }
   if (anonRequester) {
     await deleteUser(anonRequester).catch(() => undefined);
+  }
+  if (anonTvRequester) {
+    await deleteUser(anonTvRequester).catch(() => undefined);
   }
   results.push('PASS all temporary smoke test accounts & documents cleaned up');
 }

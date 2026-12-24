@@ -15,6 +15,7 @@ import {
   clearRuntimeFirebaseConfig,
   getFirebaseServices,
   isFirebaseConfigured,
+  resetFirestoreClient,
   saveRuntimeFirebaseConfig,
 } from '../services/firebase';
 import {
@@ -907,6 +908,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
 
       await deleteAllUserDataFromFirestore(ownerUid).catch(() => undefined);
+      await resetFirestoreClient().catch(() => undefined);
       firestoreUnsubRef.current?.();
       firestoreUnsubRef.current = null;
       ownerUidRef.current = null;
@@ -1144,6 +1146,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setPendingVerificationUser(null);
     accountStore.setActiveSessionAccountId(null);
     await firebaseSignOut().catch(() => undefined);
+    await resetFirestoreClient().catch(() => undefined);
     setAccount(null);
     setSelectedMedia(null);
     setPlaybackSession(null);

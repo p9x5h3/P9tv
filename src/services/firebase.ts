@@ -9,6 +9,7 @@ import {
 import {
   getFirestore,
   initializeFirestore,
+  terminate,
   type Firestore,
 } from 'firebase/firestore';
 
@@ -189,6 +190,18 @@ let cachedSignature = '';
 let cachedApp: FirebaseApp | null = null;
 let cachedAuth: Auth | null = null;
 let cachedDb: Firestore | null = null;
+
+/**
+ * Terminates and clears the cached Firestore instance when switching accounts / signing out,
+ * preventing stale per-document Watch targets or rejected target state from leaking into a new user or QR session.
+ */
+export async function resetFirestoreClient(): Promise<void> {
+  const prev = cachedDb;
+  cachedDb = null;
+  if (prev) {
+    await terminate(prev).catch(() => undefined);
+  }
+}
 
 export function saveRuntimeFirebaseConfig(rawInput: unknown): {
   ok: boolean;
