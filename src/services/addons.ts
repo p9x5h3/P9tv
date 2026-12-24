@@ -504,8 +504,26 @@ export async function resolveImdbIdForMedia(item: {
   return undefined;
 }
 
+function buildStremioResourceUrl(
+  manifestUrl: string,
+  resource: 'stream' | 'subtitles',
+  stremioType: 'movie' | 'series',
+  stremioId: string
+): string {
+  const encodedId = encodeURIComponent(stremioId);
+  try {
+    const u = new URL(manifestUrl);
+    const basePath = u.pathname.replace(/\/manifest\.json$/i, '').replace(/\/+$/, '');
+    u.pathname = `${basePath}/${resource}/${stremioType}/${encodedId}.json`;
+    return u.toString();
+  } catch {
+    const base = manifestUrl.replace(/\/manifest\.json(\?.*)?$/i, '').replace(/\/+$/, '');
+    return `${base}/${resource}/${stremioType}/${encodedId}.json`;
+  }
+}
+
 /**
- * Queries every enabled, stream-permitted third-party HTTPS Stremio add-on
+ * Queries every enabled, stream-permitted Stremio add-on
  * using the standard Stremio protocol: `<base>/stream/<movie|series>/<id>.json`.
  */
 export async function fetchStremioAddonStreams(
@@ -520,7 +538,7 @@ export async function fetchStremioAddonStreams(
       a.manifest.id !== 'org.p9tv.open-cinema' &&
       a.manifest.id !== 'org.p9tv.archive-cinema' &&
       a.grantedPermissions.includes('streams') &&
-      a.manifest.manifestUrl.startsWith('https://') &&
+      /^https?:\/\//i.test(a.manifest.manifestUrl) &&
       a.manifest.types.includes(item.mediaType)
   );
 
@@ -541,8 +559,12 @@ export async function fetchStremioAddonStreams(
   await Promise.all(
     thirdPartyAddons.map(async (addon) => {
       try {
-        const base = addon.manifest.manifestUrl.replace(/\/manifest\.json(\?.*)?$/i, '');
-        const endpoint = `${base}/stream/${stremioType}/${encodeURIComponent(stremioId)}.json`;
+        const endpoint = buildStremioResourceUrl(
+          addon.manifest.manifestUrl,
+          'stream',
+          stremioType,
+          stremioId
+        );
         const rawText = await smartFetchText(endpoint, 10000);
         if (!rawText) return;
 
@@ -550,6 +572,7 @@ export async function fetchStremioAddonStreams(
         for (const [idx, s] of (data.streams || []).entries()) {
           const url = typeof s.url === 'string' ? s.url.trim() : '';
           const externalUrl = typeof s.externalUrl === 'string' ? s.externalUrl.trim() : '';
+          const ytId = typeof s.ytId === 'string' ? s.ytId.trim() : '';
 
           const rawName = typeof s.name === 'string' ? s.name.trim() : '';
           const rawTitle =
@@ -598,13 +621,25 @@ export async function fetchStremioAddonStreams(
               verified: addon.manifest.verifiedPublisher,
               subtitles: embeddedSubs.length > 0 ? embeddedSubs : undefined,
             });
-          } else if (externalUrl.startsWith('https://')) {
+          } else if (/^https?:\/\//i.test(externalUrl)) {
             collected.push({
               id: `${addon.manifest.id}-ext-${idx}`,
               label,
               quality,
               url: '',
               externalUrl,
+              streamKind: 'external',
+              providerName: addon.manifest.name,
+              verified: addon.manifest.verifiedPublisher,
+              subtitles: embeddedSubs.length > 0 ? embeddedSubs : undefined,
+            });
+          } else if (/^[a-zA-Z0-9_-]{6,20}$/.test(ytId)) {
+            collected.push({
+              id: `${addon.manifest.id}-yt-${idx}`,
+              label,
+              quality,
+              url: '',
+              externalUrl: `https://www.youtube.com/watch?v=${ytId}`,
               streamKind: 'external',
               providerName: addon.manifest.name,
               verified: addon.manifest.verifiedPublisher,
@@ -665,14 +700,14 @@ function formatSubtitleLanguage(code: string): string {
   return SUBTITLE_LANG_NAMES[clean] || code.toUpperCase();
 }
 
-function getSubtitleEndpointBase(addon: AddonInstallation): string {
+function getSubtitleManifestUrl(addon: AddonInstallation): string {
   if (
     addon.manifest.id === 'org.p9tv.opensubs-vtt' ||
     addon.manifest.manifestUrl.includes('subtitles.p9tv.app')
   ) {
-    return 'https://opensubtitles-v3.strem.io';
+    return 'https://opensubtitles-v3.strem.io/manifest.json';
   }
-  return addon.manifest.manifestUrl.replace(/\/manifest\.json(\?.*)?$/i, '');
+  return addon.manifest.manifestUrl;
 }
 
 /**
@@ -689,7 +724,7 @@ export async function fetchStremioAddonSubtitles(
     (a) =>
       a.enabled &&
       a.grantedPermissions.includes('subtitles') &&
-      a.manifest.manifestUrl.startsWith('https://') &&
+      /^https?:\/\//i.test(a.manifest.manifestUrl) &&
       (a.manifest.types.length === 0 || a.manifest.types.includes(item.mediaType))
   );
 
@@ -710,8 +745,12 @@ export async function fetchStremioAddonSubtitles(
   await Promise.all(
     subAddons.map(async (addon) => {
       try {
-        const base = getSubtitleEndpointBase(addon);
-        const endpoint = `${base}/subtitles/${stremioType}/${encodeURIComponent(stremioId)}.json`;
+        const endpoint = buildStremioResourceUrl(
+          getSubtitleManifestUrl(addon),
+          'subtitles',
+          stremioType,
+          stremioId
+        );
         const rawText = await smartFetchText(endpoint, 10000);
         if (!rawText) return;
 

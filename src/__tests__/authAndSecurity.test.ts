@@ -647,4 +647,64 @@ describe('P9TV Plugin Repositories & Security Validation', () => {
     expect(httpRes.ok).toBe(false);
     expect(httpRes.error).toContain('must use HTTPS');
   });
+
+  it('preserves manifest query tokens when fetching Stremio add-on streams and subtitles', async () => {
+    const requestedUrls: string[] = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      return new Response(
+        JSON.stringify({
+          streams: [
+            {
+              name: 'P9TV Test 1080p',
+              url: 'https://cdn.example.org/movie.m3u8',
+            },
+          ],
+          subtitles: [
+            {
+              id: 'en-1',
+              lang: 'eng',
+              url: 'https://subs.example.org/movie.vtt',
+            },
+          ],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const { fetchStremioAddonStreams, fetchStremioAddonSubtitles } = await import('../services/addons');
+    const addon = {
+      manifest: {
+        id: 'com.example.tokenized',
+        name: 'Tokenized Addon',
+        version: '1.0.0',
+        description: 'Test',
+        publisher: 'Example',
+        verifiedPublisher: false,
+        manifestUrl: 'https://addon.example.org/cfg/manifest.json?token=abc123',
+        permissions: ['streams', 'subtitles'] as const,
+        types: ['movie'] as const,
+      },
+      enabled: true,
+      grantedPermissions: ['streams', 'subtitles'] as Array<'streams' | 'subtitles'>,
+      installedAt: Date.now(),
+      installedByProfileId: 'profile-main',
+    };
+
+    const media = { id: 1, title: 'Test Film', imdbId: 'tt1234567', mediaType: 'movie' as const };
+    const { streams } = await fetchStremioAddonStreams(media, [addon as never]);
+    const subs = await fetchStremioAddonSubtitles(media, [addon as never]);
+
+    expect(streams).toHaveLength(1);
+    expect(streams[0]?.streamKind).toBe('hls');
+    expect(subs).toHaveLength(1);
+    expect(requestedUrls).toContain(
+      'https://addon.example.org/cfg/stream/movie/tt1234567.json?token=abc123'
+    );
+    expect(requestedUrls).toContain(
+      'https://addon.example.org/cfg/subtitles/movie/tt1234567.json?token=abc123'
+    );
+  });
 });
