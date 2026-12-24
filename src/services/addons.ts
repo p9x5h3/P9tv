@@ -267,7 +267,10 @@ export async function fetchAndValidateRemoteManifest(
   manifestUrl: string,
   options: { requireHttps: boolean; verifiedOnly: boolean }
 ): Promise<AddonValidationResult> {
-  let normalized = normalizeManifestUrl(manifestUrl);
+  const withScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(manifestUrl.trim())
+    ? manifestUrl
+    : `https://${manifestUrl.trim()}`;
+  let normalized = normalizeManifestUrl(withScheme);
   const preCheck = validateAddonManifestInput(
     { id: 'precheck.tmp', name: 'Precheck', version: '1.0.0', permissions: ['catalog'], types: ['movie'] },
     normalized,
@@ -288,50 +291,47 @@ export async function fetchAndValidateRemoteManifest(
     // Already caught by preCheck
   }
 
-  try {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 9000);
-    const res = await fetch(normalized, {
-      method: 'GET',
-      headers: { Accept: 'application/json' },
-      referrerPolicy: 'no-referrer',
-      credentials: 'omit',
-      signal: controller.signal,
-    });
-    clearTimeout(timeout);
-
-    if (!res.ok) {
-      return {
-        valid: false,
-        errors: [`Remote manifest returned HTTP ${res.status} ${res.statusText}.`],
-        warnings: [],
-      };
-    }
-
-    const contentType = res.headers.get('content-type') || '';
-    if (
-      contentType &&
-      !contentType.includes('json') &&
-      !contentType.includes('text/plain')
-    ) {
-      return {
-        valid: false,
-        errors: [`Rejected unexpected content-type "${contentType}". Expected application/json.`],
-        warnings: [],
-      };
-    }
-
-    const json: unknown = await res.json();
-    return validateAddonManifestInput(json, normalized, options);
-  } catch (err) {
+  const fetched = await smartFetchDetailed(normalized, 9000);
+  if (!fetched.ok) {
     return {
       valid: false,
       errors: [
-        `Could not fetch remote manifest (${err instanceof Error ? err.message : 'Network error'}). Check CORS or HTTPS connectivity.`,
+        fetched.status
+          ? `Remote manifest returned ${fetched.error || `HTTP ${fetched.status}`}.`
+          : `Could not fetch remote manifest (${fetched.error || 'Network error'}). Check CORS or HTTPS connectivity.`,
       ],
       warnings: [],
     };
   }
+
+  let json: unknown;
+  try {
+    json = JSON.parse(fetched.body);
+  } catch {
+    return {
+      valid: false,
+      errors: ['Remote URL did not return valid JSON manifest data.'],
+      warnings: [],
+    };
+  }
+
+  // Surface a helpful error if a Nuvio JS-scraper repository index was pasted directly here
+  if (
+    json &&
+    typeof json === 'object' &&
+    !Array.isArray(json) &&
+    Array.isArray((json as Record<string, unknown>).scrapers)
+  ) {
+    return {
+      valid: false,
+      errors: [
+        'This URL is a Nuvio JavaScript-scraper repository index, not an HTTPS JSON Stremio/P9TV add-on manifest. Add it in Plugin Repositories to inspect compatibility.',
+      ],
+      warnings: [],
+    };
+  }
+
+  return validateAddonManifestInput(json, normalized, options);
 }
 
 export function resolveAuthorizedStreamsForItem(
@@ -343,6 +343,108 @@ export function resolveAuthorizedStreamsForItem(
 
 const imdbCache = new Map<string, string>();
 
+export interface SmartFetchResult {
+  ok: boolean;
+  status: number;
+  body: string;
+  error?: string;
+}
+
+/**
+ * Fetches text over HTTPS with automatic Electron IPC / Android Capacitor native fallback
+ * when WebView CORS blocks third-party GitHub/Stremio hosts.
+ */
+export async function smartFetchDetailed(
+  targetUrl: string,
+  timeoutMs = 10000
+): Promise<SmartFetchResult> {
+  let fetchError = 'Network error';
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const res = await fetch(targetUrl, {
+      method: 'GET',
+      headers: { Accept: 'application/json, text/plain, */*' },
+      referrerPolicy: 'no-referrer',
+      credentials: 'omit',
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+    const body = await res.text();
+    if (res.ok) {
+      return { ok: true, status: res.status, body };
+    }
+    return {
+      ok: false,
+      status: res.status,
+      body,
+      error: `HTTP ${res.status} ${res.statusText}`.trim(),
+    };
+  } catch (err) {
+    fetchError = err instanceof Error ? err.message : 'CORS or network error';
+  }
+
+  if (typeof window !== 'undefined') {
+    const desktop = (
+      window as unknown as {
+        p9tvDesktop?: {
+          httpRequest?: (opts: {
+            url: string;
+            method: string;
+          }) => Promise<{ status: number; body: string }>;
+        };
+      }
+    ).p9tvDesktop;
+    if (desktop?.httpRequest) {
+      try {
+        const res = await desktop.httpRequest({ url: targetUrl, method: 'GET' });
+        if (res.status >= 200 && res.status < 300) {
+          return { ok: true, status: res.status, body: res.body };
+        }
+        return {
+          ok: false,
+          status: res.status,
+          body: res.body,
+          error: `HTTP ${res.status}`,
+        };
+      } catch (err) {
+        fetchError = err instanceof Error ? err.message : fetchError;
+      }
+    }
+
+    const capPlugin = (
+      Capacitor as unknown as {
+        Plugins?: {
+          P9Updater?: {
+            httpRequest?: (opts: {
+              url: string;
+              method: string;
+            }) => Promise<{ status: number; body: string }>;
+          };
+        };
+      }
+    ).Plugins?.P9Updater;
+    if (Capacitor.isNativePlatform() && capPlugin?.httpRequest) {
+      try {
+        const res = await capPlugin.httpRequest({ url: targetUrl, method: 'GET' });
+        if (res.status >= 200 && res.status < 300) {
+          return { ok: true, status: res.status, body: res.body };
+        }
+        return {
+          ok: false,
+          status: res.status,
+          body: res.body,
+          error: `HTTP ${res.status}`,
+        };
+      } catch (err) {
+        fetchError = err instanceof Error ? err.message : fetchError;
+      }
+    }
+  }
+
+  return { ok: false, status: 0, body: '', error: fetchError };
+}
+
 /**
  * Resolves an IMDb ID (`tt...`) for any movie or series via Stremio's public HTTPS Cinemeta catalog
  * so installed Stremio add-ons work even when no TMDB API key is entered.
@@ -351,61 +453,8 @@ export async function smartFetchText(
   targetUrl: string,
   timeoutMs = 10000
 ): Promise<string | null> {
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-    const res = await fetch(targetUrl, {
-      referrerPolicy: 'no-referrer',
-      credentials: 'omit',
-      signal: controller.signal,
-    });
-    clearTimeout(timer);
-    if (res.ok) {
-      return await res.text();
-    }
-  } catch {
-    // WebView/Electron CORS block -> fall through to native HTTP bridge below
-  }
-
-  const desktop = (
-    window as unknown as {
-      p9tvDesktop?: {
-        httpRequest?: (opts: { url: string; method: string }) => Promise<{ status: number; body: string }>;
-      };
-    }
-  ).p9tvDesktop;
-  if (desktop?.httpRequest) {
-    try {
-      const res = await desktop.httpRequest({ url: targetUrl, method: 'GET' });
-      if (res.status >= 200 && res.status < 300) {
-        return res.body;
-      }
-    } catch {
-      // ignore
-    }
-  }
-
-  const capPlugin = (
-    Capacitor as unknown as {
-      Plugins?: {
-        P9Updater?: {
-          httpRequest?: (opts: { url: string; method: string }) => Promise<{ status: number; body: string }>;
-        };
-      };
-    }
-  ).Plugins?.P9Updater;
-  if (Capacitor.isNativePlatform() && capPlugin?.httpRequest) {
-    try {
-      const res = await capPlugin.httpRequest({ url: targetUrl, method: 'GET' });
-      if (res.status >= 200 && res.status < 300) {
-        return res.body;
-      }
-    } catch {
-      // ignore
-    }
-  }
-
-  return null;
+  const res = await smartFetchDetailed(targetUrl, timeoutMs);
+  return res.ok ? res.body : null;
 }
 
 export async function resolveImdbIdForMedia(item: {
@@ -787,6 +836,51 @@ export async function fetchAndParseSubtitleCues(
   return parseSrtOrVttText(text);
 }
 
+function buildRepositoryCandidateUrls(parsedUrl: URL): string[] {
+  const candidates: string[] = [];
+  const pushUnique = (u: string) => {
+    if (!candidates.includes(u)) candidates.push(u);
+  };
+
+  if (parsedUrl.hostname === 'github.com' || parsedUrl.hostname === 'www.github.com') {
+    const parts = parsedUrl.pathname.split('/').filter(Boolean);
+    if (parts.length >= 4 && (parts[2] === 'blob' || parts[2] === 'raw')) {
+      const [owner, repo, , branch, ...rest] = parts;
+      pushUnique(`https://raw.githubusercontent.com/${owner}/${repo}/${branch}/${rest.join('/')}`);
+      return candidates;
+    }
+    if (parts.length >= 4 && parts[2] === 'tree') {
+      const [owner, repo, , branch, ...rest] = parts;
+      const prefix = rest.length > 0 ? `${rest.join('/')}/` : '';
+      for (const file of ['manifest.json', 'repo.json', 'plugins.json']) {
+        pushUnique(`https://raw.githubusercontent.com/${owner}/${repo}/${branch}/${prefix}${file}`);
+      }
+      return candidates;
+    }
+    if (parts.length === 2) {
+      const [owner, repoRaw] = parts;
+      const repo = repoRaw.replace(/\.git$/i, '');
+      for (const branch of ['main', 'master']) {
+        for (const file of ['manifest.json', 'repo.json', 'plugins.json']) {
+          pushUnique(`https://raw.githubusercontent.com/${owner}/${repo}/${branch}/${file}`);
+        }
+      }
+      return candidates;
+    }
+  }
+
+  pushUnique(parsedUrl.toString());
+  if (!parsedUrl.pathname.endsWith('.json')) {
+    const basePath = parsedUrl.pathname.replace(/\/+$/, '');
+    for (const file of ['manifest.json', 'repo.json', 'plugins.json']) {
+      const u = new URL(parsedUrl.toString());
+      u.pathname = `${basePath}/${file}`;
+      pushUnique(u.toString());
+    }
+  }
+  return candidates;
+}
+
 /**
  * Fetches & safely parses any HTTPS plugin repository URL (Stremio / Nuvio JSON index,
  * GitHub raw JSON list, array of manifests, or `{ addons/plugins/manifests: [...] }`).
@@ -795,15 +889,32 @@ export async function fetchAndParseSubtitleCues(
 export async function fetchPluginRepository(
   rawUrl: string,
   options: { requireHttps: boolean }
-): Promise<{ ok: boolean; error?: string; repository?: PluginRepository }> {
-  const normalized = normalizeManifestUrl(rawUrl);
+): Promise<{
+  ok: boolean;
+  error?: string;
+  warnings?: string[];
+  repository?: PluginRepository;
+}> {
+  const rawTrimmed = rawUrl.trim();
+  if (!rawTrimmed) {
+    return { ok: false, error: 'Paste a plugin repository URL before clicking Add Repository.' };
+  }
+
+  const withScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(rawTrimmed)
+    ? rawTrimmed
+    : `https://${rawTrimmed}`;
+  const normalized = normalizeManifestUrl(withScheme);
+
   let parsedUrl: URL;
   try {
     parsedUrl = new URL(normalized);
   } catch {
-    return { ok: false, error: 'Repository URL must be a valid https:// JSON address.' };
+    return { ok: false, error: 'Repository URL must be a valid https:// JSON or GitHub address.' };
   }
 
+  if (parsedUrl.protocol === 'javascript:' || parsedUrl.protocol === 'data:') {
+    return { ok: false, error: 'Blocked: Executable or data URI schemes are strictly prohibited.' };
+  }
   if (options.requireHttps && parsedUrl.protocol !== 'https:') {
     return { ok: false, error: 'Blocked: Plugin repository URLs must use HTTPS.' };
   }
@@ -811,42 +922,24 @@ export async function fetchPluginRepository(
     return { ok: false, error: 'Blocked: Repository URL cannot point to executable scripts or binaries.' };
   }
 
-  const candidateUrls = [normalized];
-  if (!parsedUrl.pathname.endsWith('.json')) {
-    const u1 = new URL(normalized);
-    u1.pathname = `${u1.pathname.replace(/\/+$/, '')}/repo.json`;
-    const u2 = new URL(normalized);
-    u2.pathname = `${u2.pathname.replace(/\/+$/, '')}/plugins.json`;
-    const u3 = new URL(normalized);
-    u3.pathname = `${u3.pathname.replace(/\/+$/, '')}/manifest.json`;
-    candidateUrls.push(u1.toString(), u2.toString(), u3.toString());
-  }
+  const candidateUrls = buildRepositoryCandidateUrls(parsedUrl);
 
   let fetchedJson: unknown = null;
   let resolvedUrl = normalized;
   let lastError = 'Could not fetch repository JSON.';
 
   for (const url of candidateUrls) {
+    const res = await smartFetchDetailed(url, 9000);
+    if (!res.ok) {
+      lastError = res.error || (res.status ? `HTTP ${res.status}` : 'Network or CORS error');
+      continue;
+    }
     try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 9000);
-      const res = await fetch(url, {
-        method: 'GET',
-        headers: { Accept: 'application/json' },
-        referrerPolicy: 'no-referrer',
-        credentials: 'omit',
-        signal: controller.signal,
-      });
-      clearTimeout(timer);
-      if (!res.ok) {
-        lastError = `HTTP ${res.status} ${res.statusText}`;
-        continue;
-      }
-      fetchedJson = await res.json();
+      fetchedJson = JSON.parse(res.body);
       resolvedUrl = url;
       break;
-    } catch (err) {
-      lastError = err instanceof Error ? err.message : 'Network or CORS error';
+    } catch {
+      lastError = `Response from ${url} is not valid JSON`;
     }
   }
 
@@ -860,7 +953,16 @@ export async function fetchPluginRepository(
     }
     if (!data || typeof data !== 'object') return [];
     const obj = data as Record<string, unknown>;
-    const listKeys = ['plugins', 'addons', 'manifests', 'items', 'scrapers', 'extensions'];
+    const listKeys = [
+      'plugins',
+      'addons',
+      'manifests',
+      'items',
+      'scrapers',
+      'extensions',
+      'providers',
+      'repositories',
+    ];
     for (const k of listKeys) {
       const val = obj[k];
       if (Array.isArray(val)) {
@@ -873,24 +975,51 @@ export async function fetchPluginRepository(
     return [];
   };
 
+  const rootObj =
+    fetchedJson && typeof fetchedJson === 'object' && !Array.isArray(fetchedJson)
+      ? (fetchedJson as Record<string, unknown>)
+      : {};
+  const repoName =
+    (typeof rootObj.name === 'string' && rootObj.name.trim()) ||
+    parsedUrl.hostname ||
+    'Plugin Repository';
+
   const rawEntries = extractArray(fetchedJson);
   const plugins: RepoPluginEntry[] = [];
   const seenUrls = new Set<string>();
+  const skippedJsScrapers: Array<{ name: string; file: string }> = [];
 
   for (const [idx, entry] of rawEntries.entries()) {
     const manifestObj =
       entry.manifest && typeof entry.manifest === 'object'
         ? (entry.manifest as Record<string, unknown>)
         : entry;
+
+    const rawFilename =
+      (typeof entry.filename === 'string' && entry.filename.trim()) ||
+      (typeof entry.script === 'string' && entry.script.trim()) ||
+      (typeof entry.entry === 'string' && entry.entry.trim()) ||
+      '';
+
     const rawManifestUrl =
       (typeof entry.transportUrl === 'string' && entry.transportUrl) ||
       (typeof entry.manifestUrl === 'string' && entry.manifestUrl) ||
+      (typeof entry.jsonUrl === 'string' && entry.jsonUrl) ||
       (typeof entry.url === 'string' && entry.url) ||
       (typeof entry.manifest === 'string' && entry.manifest) ||
       (typeof manifestObj.manifestUrl === 'string' && manifestObj.manifestUrl) ||
-      (rawEntries.length === 1 ? resolvedUrl : '');
+      (rawEntries.length === 1 && !rawFilename ? resolvedUrl : '');
 
-    if (!rawManifestUrl) continue;
+    if (!rawManifestUrl) {
+      if (rawFilename && /\.(js|mjs|cjs)(\?|$)/i.test(rawFilename)) {
+        skippedJsScrapers.push({
+          name: String(manifestObj.name || entry.name || entry.id || `Scraper ${idx + 1}`).trim(),
+          file: rawFilename,
+        });
+      }
+      continue;
+    }
+
     const candidateManifestUrl = normalizeManifestUrl(rawManifestUrl);
     let absUrl: string;
     try {
@@ -900,7 +1029,13 @@ export async function fetchPluginRepository(
     }
 
     if (options.requireHttps && !absUrl.startsWith('https://')) continue;
-    if (/\.(apk|exe|bat|ps1|sh|dll|so|js|mjs|cjs)(\?|$)/i.test(absUrl)) continue;
+    if (/\.(apk|exe|bat|ps1|sh|dll|so|js|mjs|cjs)(\?|$)/i.test(absUrl)) {
+      skippedJsScrapers.push({
+        name: String(manifestObj.name || entry.name || `Plugin ${idx + 1}`).trim(),
+        file: absUrl,
+      });
+      continue;
+    }
     if (seenUrls.has(absUrl)) continue;
     seenUrls.add(absUrl);
 
@@ -936,21 +1071,30 @@ export async function fetchPluginRepository(
   }
 
   if (plugins.length === 0) {
+    if (skippedJsScrapers.length > 0) {
+      const sampleNames = skippedJsScrapers
+        .slice(0, 4)
+        .map((s) => s.name)
+        .join(', ');
+      return {
+        ok: false,
+        error: `Incompatible format (blocked for security): "${repoName}" is a Nuvio JavaScript-scraper repository (${skippedJsScrapers.length} executable .js files including ${sampleNames}; e.g. ${skippedJsScrapers[0].file}). P9TV strictly forbids arbitrary JavaScript execution and only installs safe HTTPS JSON manifests (Stremio / P9TV protocol).`,
+      };
+    }
     return {
       ok: false,
       error:
-        'No valid HTTPS add-on manifests found inside this repository JSON (or only executable/non-HTTPS links were present).',
+        'No valid HTTPS JSON add-on manifests found inside this repository (only non-HTTPS, missing manifestUrl/transportUrl, or executable links were present).',
     };
   }
 
-  const rootObj =
-    fetchedJson && typeof fetchedJson === 'object' && !Array.isArray(fetchedJson)
-      ? (fetchedJson as Record<string, unknown>)
-      : {};
-  const repoName =
-    (typeof rootObj.name === 'string' && rootObj.name.trim()) ||
-    parsedUrl.hostname ||
-    'Plugin Repository';
+  const warnings: string[] = [];
+  if (skippedJsScrapers.length > 0) {
+    warnings.push(
+      `Security filter skipped ${skippedJsScrapers.length} executable .js scraper entry/entries in "${repoName}".`
+    );
+  }
+
   const repoDesc =
     typeof rootObj.description === 'string' && rootObj.description.trim()
       ? rootObj.description.trim()
@@ -958,6 +1102,7 @@ export async function fetchPluginRepository(
 
   return {
     ok: true,
+    warnings: warnings.length > 0 ? warnings : undefined,
     repository: {
       id: `repo-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       name: repoName,

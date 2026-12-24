@@ -239,8 +239,12 @@ interface AppContextValue {
   toggleAddonEnabled: (addonId: string) => void;
   toggleAddonPermission: (addonId: string, permission: AddonPermission) => void;
   removeAddon: (addonId: string) => void;
-  addPluginRepository: (repoUrl: string) => Promise<{ ok: boolean; message: string }>;
-  refreshPluginRepository: (repoId: string) => Promise<{ ok: boolean; message: string }>;
+  addPluginRepository: (
+    repoUrl: string
+  ) => Promise<{ ok: boolean; message: string; warnings?: string[] }>;
+  refreshPluginRepository: (
+    repoId: string
+  ) => Promise<{ ok: boolean; message: string; warnings?: string[] }>;
   removePluginRepository: (repoId: string) => void;
   exportSyncBundle: () => string;
   importSyncBundle: (raw: string) => { ok: boolean; message: string };
@@ -1737,16 +1741,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const addPluginRepository = useCallback(
     async (repoUrl: string) => {
       if (!account || !activeProfile?.isMain) {
-        return {
-          ok: false,
-          message: 'Only the Main profile can add shared plugin repositories.',
-        };
+        const message = 'Only the Main profile can add shared plugin repositories.';
+        pushToast({ title: 'Repository Action Blocked', description: message, variant: 'warning' });
+        return { ok: false, message };
       }
       const res = await fetchPluginRepository(repoUrl, {
         requireHttps: account.settings.integrations.requireHttpsManifests,
       });
       if (!res.ok || !res.repository) {
-        return { ok: false, message: res.error || 'Failed to add plugin repository.' };
+        const message = res.error || 'Failed to add plugin repository.';
+        pushToast({ title: 'Repository Load Failed', description: message, variant: 'error' });
+        return { ok: false, message };
       }
       const existingRepos = account.settings.integrations.repositories || [];
       const nextRepos: PluginRepository[] = [
@@ -1761,7 +1766,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       });
       return {
         ok: true,
-        message: `Loaded "${res.repository.name}" (${res.repository.plugins.length} plugins).`,
+        message: `Loaded "${res.repository.name}" (${res.repository.plugins.length} plugin${res.repository.plugins.length === 1 ? '' : 's'}).`,
+        warnings: res.warnings,
       };
     },
     [account, activeProfile, updateSettings, pushToast]
@@ -1770,17 +1776,25 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const refreshPluginRepository = useCallback(
     async (repoId: string) => {
       if (!account || !activeProfile?.isMain) {
-        return { ok: false, message: 'Only the Main profile can refresh repositories.' };
+        const message = 'Only the Main profile can refresh repositories.';
+        pushToast({ title: 'Repository Action Blocked', description: message, variant: 'warning' });
+        return { ok: false, message };
       }
       const target = (account.settings.integrations.repositories || []).find(
         (r) => r.id === repoId
       );
-      if (!target) return { ok: false, message: 'Repository not found.' };
+      if (!target) {
+        const message = 'Repository not found.';
+        pushToast({ title: 'Refresh Failed', description: message, variant: 'error' });
+        return { ok: false, message };
+      }
       const res = await fetchPluginRepository(target.url, {
         requireHttps: account.settings.integrations.requireHttpsManifests,
       });
       if (!res.ok || !res.repository) {
-        return { ok: false, message: res.error || 'Could not refresh repository.' };
+        const message = res.error || 'Could not refresh repository.';
+        pushToast({ title: 'Repository Refresh Failed', description: message, variant: 'error' });
+        return { ok: false, message };
       }
       const nextRepos = (account.settings.integrations.repositories || []).map((r) =>
         r.id === repoId
@@ -1788,12 +1802,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           : r
       );
       updateSettings('integrations', { repositories: nextRepos });
+      const message = `Refreshed "${target.name}" (${res.repository.plugins.length} plugin${res.repository.plugins.length === 1 ? '' : 's'}).`;
+      pushToast({ title: 'Repository Refreshed', description: message, variant: 'success' });
       return {
         ok: true,
-        message: `Refreshed "${target.name}" (${res.repository.plugins.length} plugins).`,
+        message,
+        warnings: res.warnings,
       };
     },
-    [account, activeProfile, updateSettings]
+    [account, activeProfile, updateSettings, pushToast]
   );
 
   const removePluginRepository = useCallback(

@@ -512,3 +512,139 @@ describe('P9TV Firebase Spark Authentication, Sync, QR & Security Suite', () => 
     expect(rules).toContain('allow read, write: if false;');
   });
 });
+
+describe('P9TV Plugin Repositories & Security Validation', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('normalizes GitHub repository URLs and loads compatible HTTPS JSON manifests', async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === 'https://raw.githubusercontent.com/example/stremio-repo/main/manifest.json') {
+        return new Response(
+          JSON.stringify({
+            name: 'Community Stremio Index',
+            addons: [
+              {
+                id: 'com.example.streams',
+                name: 'Example HTTPS Streams',
+                version: '1.2.0',
+                transportUrl: 'https://addons.example.org/streams/manifest.json',
+                publisher: 'Example Dev',
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      return new Response('Not Found', { status: 404, statusText: 'Not Found' });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const { fetchPluginRepository } = await import('../services/addons');
+    const res = await fetchPluginRepository('github.com/example/stremio-repo', {
+      requireHttps: true,
+    });
+
+    expect(res.ok).toBe(true);
+    expect(res.repository?.name).toBe('Community Stremio Index');
+    expect(res.repository?.url).toBe(
+      'https://raw.githubusercontent.com/example/stremio-repo/main/manifest.json'
+    );
+    expect(res.repository?.plugins).toHaveLength(1);
+    expect(res.repository?.plugins[0]?.manifestUrl).toBe(
+      'https://addons.example.org/streams/manifest.json'
+    );
+  });
+
+  it('detects Nuvio JavaScript-scraper repositories (Phisher/Yoru) and blocks arbitrary JS execution clearly', async () => {
+    const fetchMock = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          name: "Yoru's Repo",
+          version: '1.0.0',
+          scrapers: [
+            {
+              id: '4khdhub',
+              name: '4KHDHub',
+              version: '1.0.2',
+              author: 'Nuvio Team',
+              supportedTypes: ['movie', 'tv'],
+              filename: 'providers/4khdhub.js',
+            },
+            {
+              id: 'animepahe',
+              name: 'AnimePahe',
+              version: '1.0.1',
+              author: 'Nuvio Team',
+              supportedTypes: ['movie', 'tv'],
+              filename: 'providers/animepahe.js',
+            },
+          ],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      )
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const { fetchPluginRepository } = await import('../services/addons');
+    const res = await fetchPluginRepository(
+      'https://raw.githubusercontent.com/yoruix/nuvio-providers/refs/heads/main/manifest.json',
+      { requireHttps: true }
+    );
+
+    expect(res.ok).toBe(false);
+    expect(res.error).toContain("Yoru's Repo");
+    expect(res.error).toContain('Nuvio JavaScript-scraper repository');
+    expect(res.error).toContain('providers/4khdhub.js');
+  });
+
+  it('keeps compatible HTTPS JSON entries and warns when hybrid repositories include .js scrapers', async () => {
+    const fetchMock = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          name: 'Hybrid Repo',
+          plugins: [
+            {
+              id: 'safe.subs',
+              name: 'Safe WebVTT Subs',
+              manifestUrl: 'https://subs.example.org/manifest.json',
+            },
+            {
+              id: 'unsafe.scraper',
+              name: 'Executable JS Scraper',
+              filename: 'providers/unsafe.js',
+            },
+          ],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      )
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const { fetchPluginRepository } = await import('../services/addons');
+    const res = await fetchPluginRepository('https://repo.example.org/plugins.json', {
+      requireHttps: true,
+    });
+
+    expect(res.ok).toBe(true);
+    expect(res.repository?.plugins).toHaveLength(1);
+    expect(res.repository?.plugins[0]?.id).toBe('safe.subs');
+    expect(res.warnings?.[0]).toContain('skipped 1 executable .js scraper');
+  });
+
+  it('returns explicit error messages for empty or non-HTTPS repository URLs instead of failing silently', async () => {
+    const { fetchPluginRepository } = await import('../services/addons');
+
+    const emptyRes = await fetchPluginRepository('   ', { requireHttps: true });
+    expect(emptyRes.ok).toBe(false);
+    expect(emptyRes.error).toContain('Paste a plugin repository URL');
+
+    const httpRes = await fetchPluginRepository('http://example.com/repo.json', {
+      requireHttps: true,
+    });
+    expect(httpRes.ok).toBe(false);
+    expect(httpRes.error).toContain('must use HTTPS');
+  });
+});

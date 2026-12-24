@@ -146,6 +146,13 @@ export function SettingsDetailPage({ category }: { category: SettingsCategoryId 
   } | null>(null);
   const [repoUrlInput, setRepoUrlInput] = useState('');
   const [repoBusy, setRepoBusy] = useState(false);
+  const [repoFeedback, setRepoFeedback] = useState<{
+    ok: boolean;
+    message: string;
+    warnings?: string[];
+  } | null>(null);
+  const [repoRefreshingId, setRepoRefreshingId] = useState<string | null>(null);
+  const [repoInstallingUrl, setRepoInstallingUrl] = useState<string | null>(null);
   const [syncInput, setSyncInput] = useState('');
   const [syncGeneratedCode, setSyncGeneratedCode] = useState('');
   const [updateServerUrl, setUpdateServerUrl] = useState(() => getSavedUpdateServerUrl());
@@ -1265,24 +1272,42 @@ export function SettingsDetailPage({ category }: { category: SettingsCategoryId 
                   </div>
                 </div>
 
-                {isMain && (
+                {isMain ? (
                   <form
                     onSubmit={async (e) => {
                       e.preventDefault();
+                      if (!repoUrlInput.trim()) {
+                        setRepoFeedback({
+                          ok: false,
+                          message: 'Enter a valid HTTPS repository JSON or GitHub repository URL.',
+                        });
+                        return;
+                      }
+                      setRepoFeedback(null);
                       setRepoBusy(true);
-                      const res = await addPluginRepository(repoUrlInput);
-                      setRepoBusy(false);
-                      setAddonFeedback(res);
-                      if (res.ok) setRepoUrlInput('');
+                      try {
+                        const res = await addPluginRepository(repoUrlInput);
+                        setRepoFeedback(res);
+                        if (res.ok) setRepoUrlInput('');
+                      } catch (err) {
+                        setRepoFeedback({
+                          ok: false,
+                          message:
+                            err instanceof Error
+                              ? err.message
+                              : 'Unexpected error while loading plugin repository.',
+                        });
+                      } finally {
+                        setRepoBusy(false);
+                      }
                     }}
                     className="flex flex-col sm:flex-row gap-2.5"
                   >
                     <input
-                      type="url"
-                      required
+                      type="text"
                       value={repoUrlInput}
                       onChange={(e) => setRepoUrlInput(e.target.value)}
-                      placeholder="https://raw.githubusercontent.com/.../repo.json or plugins.json"
+                      placeholder="https://raw.githubusercontent.com/.../manifest.json or github.com/user/repo"
                       className="tv-focusable flex-1 rounded-xl border border-white/15 bg-[#09090B]/80 px-3.5 py-2.5 text-sm text-white placeholder:text-zinc-600"
                     />
                     <button
@@ -1293,6 +1318,40 @@ export function SettingsDetailPage({ category }: { category: SettingsCategoryId 
                       {repoBusy ? 'Loading Repo...' : 'Add Repository'}
                     </button>
                   </form>
+                ) : (
+                  <p className="rounded-xl border border-amber-500/35 bg-amber-500/10 p-3 text-xs text-amber-200">
+                    Switch to your Main profile to add, refresh, or remove shared plugin repositories.
+                  </p>
+                )}
+
+                {repoFeedback && (
+                  <div
+                    role="status"
+                    className={`rounded-xl border p-3 text-xs ${
+                      repoFeedback.ok
+                        ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200'
+                        : 'border-p9-accent bg-p9-crimson/30 text-white'
+                    }`}
+                  >
+                    <p className="font-semibold">{repoFeedback.message}</p>
+                    {!repoFeedback.ok &&
+                      repoFeedback.message.includes('Verified Publishers Only') &&
+                      lastBlockedUrl && (
+                        <button
+                          type="button"
+                          onClick={handleAllowUnverifiedAndRetry}
+                          className="tv-focusable mt-2.5 rounded-lg bg-p9-accent px-3 py-1.5 text-xs font-bold text-white"
+                        >
+                          Disable &quot;Verified Only&quot; (Keep Warning) &amp; Install Now
+                        </button>
+                      )}
+                    {repoFeedback.warnings?.map((w, i) => (
+                      <p key={i} className="mt-1 flex items-center gap-1.5 text-amber-300">
+                        <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                        {w}
+                      </p>
+                    ))}
+                  </div>
                 )}
 
                 {(settings.integrations.repositories || []).length > 0 ? (
@@ -1313,15 +1372,31 @@ export function SettingsDetailPage({ category }: { category: SettingsCategoryId 
                             <div className="flex items-center gap-2">
                               <button
                                 type="button"
-                                onClick={() => void refreshPluginRepository(repo.id)}
-                                className="tv-focusable inline-flex items-center gap-1 rounded-lg border border-white/10 bg-[#171116] px-2.5 py-1 text-[11px] font-semibold text-white hover:border-p9-accent"
+                                disabled={repoRefreshingId === repo.id}
+                                onClick={async () => {
+                                  setRepoRefreshingId(repo.id);
+                                  const res = await refreshPluginRepository(repo.id);
+                                  setRepoRefreshingId(null);
+                                  setRepoFeedback(res);
+                                }}
+                                className="tv-focusable inline-flex items-center gap-1 rounded-lg border border-white/10 bg-[#171116] px-2.5 py-1 text-[11px] font-semibold text-white hover:border-p9-accent disabled:opacity-50"
                               >
-                                <RefreshCw className="h-3 w-3" />
-                                Refresh
+                                <RefreshCw
+                                  className={`h-3 w-3 ${
+                                    repoRefreshingId === repo.id ? 'animate-spin' : ''
+                                  }`}
+                                />
+                                {repoRefreshingId === repo.id ? 'Refreshing...' : 'Refresh'}
                               </button>
                               <button
                                 type="button"
-                                onClick={() => removePluginRepository(repo.id)}
+                                onClick={() => {
+                                  removePluginRepository(repo.id);
+                                  setRepoFeedback({
+                                    ok: true,
+                                    message: `Removed repository "${repo.name}".`,
+                                  });
+                                }}
                                 aria-label={`Remove ${repo.name}`}
                                 className="tv-focusable rounded-lg border border-white/10 bg-[#171116] p-1.5 text-[#A1A1AA] hover:text-p9-accent"
                               >
@@ -1338,6 +1413,7 @@ export function SettingsDetailPage({ category }: { category: SettingsCategoryId 
                                 a.manifest.manifestUrl === plug.manifestUrl ||
                                 a.manifest.id === plug.id
                             );
+                            const isInstalling = repoInstallingUrl === plug.manifestUrl;
                             return (
                               <div
                                 key={`${repo.id}-${plug.manifestUrl}`}
@@ -1359,21 +1435,29 @@ export function SettingsDetailPage({ category }: { category: SettingsCategoryId 
                                 {isMain && (
                                   <button
                                     type="button"
-                                    disabled={alreadyInstalled}
+                                    disabled={alreadyInstalled || isInstalling}
                                     onClick={async () => {
+                                      setRepoInstallingUrl(plug.manifestUrl);
                                       const res = await installAddonFromUrl(
                                         plug.manifestUrl,
                                         false
                                       );
+                                      setRepoInstallingUrl(null);
+                                      if (!res.ok) setLastBlockedUrl(plug.manifestUrl);
                                       setAddonFeedback(res);
+                                      setRepoFeedback(res);
                                     }}
                                     className={`tv-focusable shrink-0 rounded-lg px-2.5 py-1.5 text-[11px] font-bold ${
                                       alreadyInstalled
                                         ? 'bg-emerald-500/20 text-emerald-300'
-                                        : 'bg-p9-accent text-white hover:brightness-110'
+                                        : 'bg-p9-accent text-white hover:brightness-110 disabled:opacity-50'
                                     }`}
                                   >
-                                    {alreadyInstalled ? 'Installed' : 'Install'}
+                                    {alreadyInstalled
+                                      ? 'Installed'
+                                      : isInstalling
+                                      ? 'Installing...'
+                                      : 'Install'}
                                   </button>
                                 )}
                               </div>
