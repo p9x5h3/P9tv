@@ -123,8 +123,8 @@ export function validateAddonManifestInput(
     if (parsedUrl.protocol === 'javascript:' || parsedUrl.protocol === 'data:') {
       errors.push('Blocked: Executable or data URI schemes are strictly prohibited.');
     }
-    if (/\.(apk|exe|bat|ps1|sh|dll|so|js|mjs|cjs)(\?|$)/i.test(parsedUrl.pathname)) {
-      errors.push('Blocked: Manifest URL cannot point to an executable binary or JavaScript bundle.');
+    if (/\.(apk|exe|bat|ps1|sh|dll|so|js|mjs|cjs|cs3|jar|dex)(\?|$)/i.test(parsedUrl.pathname)) {
+      errors.push('Blocked: Manifest URL cannot point to an executable binary, CloudStream package, or JavaScript bundle.');
     }
   }
 
@@ -957,8 +957,30 @@ export async function fetchPluginRepository(
   if (options.requireHttps && parsedUrl.protocol !== 'https:') {
     return { ok: false, error: 'Blocked: Plugin repository URLs must use HTTPS.' };
   }
-  if (/\.(apk|exe|bat|ps1|sh|dll|so|js|mjs|cjs)(\?|$)/i.test(parsedUrl.pathname)) {
+  if (/\.(apk|exe|bat|ps1|sh|dll|so|js|mjs|cjs|cs3|jar|dex)(\?|$)/i.test(parsedUrl.pathname)) {
     return { ok: false, error: 'Blocked: Repository URL cannot point to executable scripts or binaries.' };
+  }
+
+  const hostLower = parsedUrl.hostname.toLowerCase();
+  if (
+    (hostLower === 'nuvioplugin.com' || hostLower.endsWith('.nuvioplugin.com')) &&
+    !parsedUrl.pathname.endsWith('.json')
+  ) {
+    return {
+      ok: false,
+      error:
+        'nuvioplugin.com is a Nuvio web catalog linking to JavaScript-scraper repositories (.js files). P9TV strictly forbids arbitrary JavaScript execution and only supports safe HTTPS JSON add-on manifests (Stremio / P9TV protocol).',
+    };
+  }
+  if (
+    (hostLower === 'cloudstreamrepo.com' || hostLower.endsWith('.cloudstreamrepo.com')) &&
+    !parsedUrl.pathname.endsWith('.json')
+  ) {
+    return {
+      ok: false,
+      error:
+        'cloudstreamrepo.com is a CloudStream web catalog linking to compiled Android DEX/JAR extensions (.cs3/.jar). P9TV blocks native/compiled code execution and only installs safe HTTPS JSON manifests (Stremio / P9TV protocol).',
+    };
   }
 
   const candidateUrls = buildRepositoryCandidateUrls(parsedUrl);
@@ -984,6 +1006,49 @@ export async function fetchPluginRepository(
 
   if (!fetchedJson) {
     return { ok: false, error: `Repository load failed (${lastError}).` };
+  }
+
+  // Follow CloudStream `repo.json` -> `pluginLists` index if present so `.cs3/.jar` binaries are diagnosed clearly
+  if (
+    fetchedJson &&
+    typeof fetchedJson === 'object' &&
+    !Array.isArray(fetchedJson) &&
+    Array.isArray((fetchedJson as Record<string, unknown>).pluginLists)
+  ) {
+    const lists = (fetchedJson as Record<string, unknown>).pluginLists as unknown[];
+    const listEntries: Array<Record<string, unknown>> = [];
+    for (const rawListUrl of lists.slice(0, 3)) {
+      if (typeof rawListUrl !== 'string') continue;
+      let absListUrl = '';
+      try {
+        absListUrl = new URL(normalizeManifestUrl(rawListUrl), resolvedUrl).toString();
+      } catch {
+        continue;
+      }
+      if (options.requireHttps && !absListUrl.startsWith('https://')) continue;
+      const listRes = await smartFetchDetailed(absListUrl, 9000);
+      if (!listRes.ok) continue;
+      try {
+        const parsedList: unknown = JSON.parse(listRes.body);
+        if (Array.isArray(parsedList)) {
+          for (const item of parsedList) {
+            if (item && typeof item === 'object') {
+              listEntries.push(item as Record<string, unknown>);
+            }
+          }
+        }
+      } catch {
+        // ignore invalid list
+      }
+    }
+    if (listEntries.length > 0) {
+      const rootMeta = fetchedJson as Record<string, unknown>;
+      fetchedJson = {
+        name: typeof rootMeta.name === 'string' ? rootMeta.name : parsedUrl.hostname,
+        description: typeof rootMeta.description === 'string' ? rootMeta.description : undefined,
+        plugins: listEntries,
+      };
+    }
   }
 
   const extractArray = (data: unknown): Array<Record<string, unknown>> => {
@@ -1027,6 +1092,7 @@ export async function fetchPluginRepository(
   const plugins: RepoPluginEntry[] = [];
   const seenUrls = new Set<string>();
   const skippedJsScrapers: Array<{ name: string; file: string }> = [];
+  const skippedBinaryPlugins: Array<{ name: string; file: string }> = [];
 
   for (const [idx, entry] of rawEntries.entries()) {
     const manifestObj =
@@ -1068,7 +1134,14 @@ export async function fetchPluginRepository(
     }
 
     if (options.requireHttps && !absUrl.startsWith('https://')) continue;
-    if (/\.(apk|exe|bat|ps1|sh|dll|so|js|mjs|cjs)(\?|$)/i.test(absUrl)) {
+    if (/\.(cs3|jar|dex|apk|exe|bat|ps1|sh|dll|so)(\?|$)/i.test(absUrl)) {
+      skippedBinaryPlugins.push({
+        name: String(manifestObj.name || entry.name || entry.internalName || `Extension ${idx + 1}`).trim(),
+        file: absUrl,
+      });
+      continue;
+    }
+    if (/\.(js|mjs|cjs)(\?|$)/i.test(absUrl)) {
       skippedJsScrapers.push({
         name: String(manifestObj.name || entry.name || `Plugin ${idx + 1}`).trim(),
         file: absUrl,
@@ -1110,6 +1183,16 @@ export async function fetchPluginRepository(
   }
 
   if (plugins.length === 0) {
+    if (skippedBinaryPlugins.length > 0) {
+      const sampleNames = skippedBinaryPlugins
+        .slice(0, 4)
+        .map((s) => s.name)
+        .join(', ');
+      return {
+        ok: false,
+        error: `Incompatible format (blocked for security): "${repoName}" is a CloudStream compiled bytecode repository (${skippedBinaryPlugins.length} binary .cs3/.jar extensions including ${sampleNames}). P9TV strictly forbids compiled native/executable plugins and only installs safe HTTPS JSON manifests (Stremio / P9TV protocol).`,
+      };
+    }
     if (skippedJsScrapers.length > 0) {
       const sampleNames = skippedJsScrapers
         .slice(0, 4)
@@ -1128,6 +1211,11 @@ export async function fetchPluginRepository(
   }
 
   const warnings: string[] = [];
+  if (skippedBinaryPlugins.length > 0) {
+    warnings.push(
+      `Security filter skipped ${skippedBinaryPlugins.length} compiled CloudStream .cs3/.jar extension(s) in "${repoName}".`
+    );
+  }
   if (skippedJsScrapers.length > 0) {
     warnings.push(
       `Security filter skipped ${skippedJsScrapers.length} executable .js scraper entry/entries in "${repoName}".`

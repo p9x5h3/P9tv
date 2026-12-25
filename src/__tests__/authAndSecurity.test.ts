@@ -707,4 +707,55 @@ describe('P9TV Plugin Repositories & Security Validation', () => {
       'https://addon.example.org/cfg/subtitles/movie/tt1234567.json?token=abc123'
     );
   });
+
+  it('detects CloudStream repo.json/.cs3 binaries and directory URLs (nuvioplugin.com / cloudstreamrepo.com) clearly', async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === 'https://raw.githubusercontent.com/example/cs-repo/builds/repo.json') {
+        return new Response(
+          JSON.stringify({
+            name: 'Phisher CS Repo',
+            manifestVersion: 1,
+            pluginLists: ['https://raw.githubusercontent.com/example/cs-repo/builds/plugins.json'],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (url === 'https://raw.githubusercontent.com/example/cs-repo/builds/plugins.json') {
+        return new Response(
+          JSON.stringify([
+            {
+              name: 'Anichi',
+              url: 'https://raw.githubusercontent.com/example/cs-repo/builds/Anichi.cs3',
+              jarUrl: 'https://raw.githubusercontent.com/example/cs-repo/builds/Anichi.jar',
+            },
+          ]),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      return new Response('Not Found', { status: 404, statusText: 'Not Found' });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const { fetchPluginRepository } = await import('../services/addons');
+    const csRes = await fetchPluginRepository(
+      'https://raw.githubusercontent.com/example/cs-repo/builds/repo.json',
+      { requireHttps: true }
+    );
+    expect(csRes.ok).toBe(false);
+    expect(csRes.error).toContain('CloudStream compiled bytecode repository');
+    expect(csRes.error).toContain('Anichi');
+
+    const nuvioSite = await fetchPluginRepository('https://nuvioplugin.com/', {
+      requireHttps: true,
+    });
+    expect(nuvioSite.ok).toBe(false);
+    expect(nuvioSite.error).toContain('nuvioplugin.com');
+
+    const csSite = await fetchPluginRepository('https://cloudstreamrepo.com/', {
+      requireHttps: true,
+    });
+    expect(csSite.ok).toBe(false);
+    expect(csSite.error).toContain('cloudstreamrepo.com');
+  });
 });
