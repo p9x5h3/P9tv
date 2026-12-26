@@ -63,6 +63,7 @@ export interface StreamSource {
   isDemoPublicDomain?: boolean;
   audioTracks?: AudioTrack[];
   subtitles?: SubtitleTrack[];
+  headers?: Record<string, string>;
 }
 
 export interface SubtitleTrack {
@@ -239,6 +240,9 @@ export interface RepoPluginEntry {
   description?: string;
   manifestUrl: string;
   publisher?: string;
+  kind?: 'stremio-json' | 'nuvio-js';
+  enabled?: boolean;
+  supportedTypes?: MediaType[];
 }
 
 export interface PluginRepository {
@@ -246,6 +250,10 @@ export interface PluginRepository {
   name: string;
   url: string;
   description?: string;
+  kind?: 'stremio-json' | 'nuvio-js';
+  enabled?: boolean;
+  consentGranted?: boolean;
+  consentGrantedAt?: number;
   addedAt: number;
   lastSyncedAt: number;
   plugins: RepoPluginEntry[];

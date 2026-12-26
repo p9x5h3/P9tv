@@ -27,6 +27,7 @@ import {
 import { useApp } from '../context/AppContext';
 import {
   fetchAndParseSubtitleCues,
+  fetchNuvioRepositoryStreams,
   fetchStremioAddonStreams,
   fetchStremioAddonSubtitles,
 } from '../services/addons';
@@ -344,14 +345,26 @@ export function VideoPlayer() {
 
     let cancelled = false;
 
-    fetchStremioAddonStreams(
-      sess.media,
-      acc.settings.integrations.sharedAddons,
-      sess.seasonNumber,
-      sess.episodeNumber
-    ).then((res) => {
-      if (!cancelled && res.streams.length > 0) {
-        setExtraAddonSources(res.streams.filter((s) => Boolean(s.url || s.externalUrl)));
+    Promise.all([
+      fetchStremioAddonStreams(
+        sess.media,
+        acc.settings.integrations.sharedAddons,
+        sess.seasonNumber,
+        sess.episodeNumber
+      ),
+      fetchNuvioRepositoryStreams(
+        sess.media,
+        acc.settings.integrations.repositories,
+        sess.seasonNumber,
+        sess.episodeNumber,
+        acc.settings.integrations.requireHttpsManifests
+      ),
+    ]).then(([res, nuvioStreams]) => {
+      const merged = [...res.streams, ...nuvioStreams].filter((s) =>
+        Boolean(s.url || s.externalUrl)
+      );
+      if (!cancelled && merged.length > 0) {
+        setExtraAddonSources(merged);
       }
     });
 

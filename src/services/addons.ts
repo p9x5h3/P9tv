@@ -1,4 +1,5 @@
 import { Capacitor } from '@capacitor/core';
+import { runNuvioProviderInSandbox } from '../sandbox/sandboxHost';
 import type {
   AddonInstallation,
   AddonManifest,
@@ -9,6 +10,13 @@ import type {
   StreamSource,
   SubtitleTrack,
 } from '../types';
+import { executeHardenedPluginHttp } from './pluginProxy';
+import {
+  PLUGIN_MAX_SCRIPT_BYTES,
+  isDisallowedIpLiteral,
+  sanitizePluginRequestHeaders,
+  validatePluginProxyUrl,
+} from './pluginProxyPolicy';
 
 export interface AddonValidationResult {
   valid: boolean;
@@ -969,7 +977,7 @@ export async function fetchPluginRepository(
     return {
       ok: false,
       error:
-        'nuvioplugin.com is a Nuvio web catalog linking to JavaScript-scraper repositories (.js files). P9TV strictly forbids arbitrary JavaScript execution and only supports safe HTTPS JSON add-on manifests (Stremio / P9TV protocol).',
+        'nuvioplugin.com is a catalog directory webpage, not a JSON manifest. Open a plugin/repo on nuvioplugin.com, copy its raw GitHub or manifest.json URL (for example github.com/phisher98/nuvio-providers or github.com/yoruix/nuvio-providers), and paste that link here.',
     };
   }
   if (
@@ -979,7 +987,7 @@ export async function fetchPluginRepository(
     return {
       ok: false,
       error:
-        'cloudstreamrepo.com is a CloudStream web catalog linking to compiled Android DEX/JAR extensions (.cs3/.jar). P9TV blocks native/compiled code execution and only installs safe HTTPS JSON manifests (Stremio / P9TV protocol).',
+        'cloudstreamrepo.com links to compiled Android CloudStream bytecode (.cs3/.jar). P9TV strictly forbids compiled native binaries and only supports Stremio HTTPS JSON manifests or double-isolated Nuvio JavaScript repositories.',
     };
   }
 
@@ -1090,9 +1098,22 @@ export async function fetchPluginRepository(
 
   const rawEntries = extractArray(fetchedJson);
   const plugins: RepoPluginEntry[] = [];
+  const nuvioEntries: RepoPluginEntry[] = [];
   const seenUrls = new Set<string>();
   const skippedJsScrapers: Array<{ name: string; file: string }> = [];
   const skippedBinaryPlugins: Array<{ name: string; file: string }> = [];
+
+  const mapSupportedTypes = (rawTypes: unknown): MediaType[] | undefined => {
+    if (!Array.isArray(rawTypes)) return undefined;
+    const mapped: MediaType[] = [];
+    for (const t of rawTypes) {
+      if (t === 'movie' && !mapped.includes('movie')) mapped.push('movie');
+      if ((t === 'tv' || t === 'series' || t === 'anime') && !mapped.includes('tv')) {
+        mapped.push('tv');
+      }
+    }
+    return mapped.length > 0 ? mapped : undefined;
+  };
 
   for (const [idx, entry] of rawEntries.entries()) {
     const manifestObj =
@@ -1113,17 +1134,10 @@ export async function fetchPluginRepository(
       (typeof entry.url === 'string' && entry.url) ||
       (typeof entry.manifest === 'string' && entry.manifest) ||
       (typeof manifestObj.manifestUrl === 'string' && manifestObj.manifestUrl) ||
+      rawFilename ||
       (rawEntries.length === 1 && !rawFilename ? resolvedUrl : '');
 
-    if (!rawManifestUrl) {
-      if (rawFilename && /\.(js|mjs|cjs)(\?|$)/i.test(rawFilename)) {
-        skippedJsScrapers.push({
-          name: String(manifestObj.name || entry.name || entry.id || `Scraper ${idx + 1}`).trim(),
-          file: rawFilename,
-        });
-      }
-      continue;
-    }
+    if (!rawManifestUrl) continue;
 
     const candidateManifestUrl = normalizeManifestUrl(rawManifestUrl);
     let absUrl: string;
@@ -1137,13 +1151,6 @@ export async function fetchPluginRepository(
     if (/\.(cs3|jar|dex|apk|exe|bat|ps1|sh|dll|so)(\?|$)/i.test(absUrl)) {
       skippedBinaryPlugins.push({
         name: String(manifestObj.name || entry.name || entry.internalName || `Extension ${idx + 1}`).trim(),
-        file: absUrl,
-      });
-      continue;
-    }
-    if (/\.(js|mjs|cjs)(\?|$)/i.test(absUrl)) {
-      skippedJsScrapers.push({
-        name: String(manifestObj.name || entry.name || `Plugin ${idx + 1}`).trim(),
         file: absUrl,
       });
       continue;
@@ -1172,6 +1179,26 @@ export async function fetchPluginRepository(
         ? entry.author
         : parsedUrl.hostname;
 
+    if (/\.(js|mjs|cjs)(\?|$)/i.test(absUrl)) {
+      const checkedProxy = validatePluginProxyUrl(absUrl);
+      if (!checkedProxy.ok) {
+        skippedJsScrapers.push({ name, file: absUrl });
+        continue;
+      }
+      nuvioEntries.push({
+        id,
+        name,
+        version,
+        description,
+        manifestUrl: absUrl,
+        publisher,
+        kind: 'nuvio-js',
+        enabled: true,
+        supportedTypes: mapSupportedTypes(entry.supportedTypes ?? manifestObj.supportedTypes),
+      });
+      continue;
+    }
+
     plugins.push({
       id,
       name,
@@ -1179,10 +1206,11 @@ export async function fetchPluginRepository(
       description,
       manifestUrl: absUrl,
       publisher,
+      kind: 'stremio-json',
     });
   }
 
-  if (plugins.length === 0) {
+  if (plugins.length === 0 && nuvioEntries.length === 0) {
     if (skippedBinaryPlugins.length > 0) {
       const sampleNames = skippedBinaryPlugins
         .slice(0, 4)
@@ -1190,25 +1218,24 @@ export async function fetchPluginRepository(
         .join(', ');
       return {
         ok: false,
-        error: `Incompatible format (blocked for security): "${repoName}" is a CloudStream compiled bytecode repository (${skippedBinaryPlugins.length} binary .cs3/.jar extensions including ${sampleNames}). P9TV strictly forbids compiled native/executable plugins and only installs safe HTTPS JSON manifests (Stremio / P9TV protocol).`,
+        error: `Incompatible format (blocked for security): "${repoName}" is a CloudStream compiled bytecode repository (${skippedBinaryPlugins.length} binary .cs3/.jar extensions including ${sampleNames}). CloudStream .cs3 and .jar binaries are unsupported.`,
       };
     }
     if (skippedJsScrapers.length > 0) {
-      const sampleNames = skippedJsScrapers
-        .slice(0, 4)
-        .map((s) => s.name)
-        .join(', ');
       return {
         ok: false,
-        error: `Incompatible format (blocked for security): "${repoName}" is a Nuvio JavaScript-scraper repository (${skippedJsScrapers.length} executable .js files including ${sampleNames}; e.g. ${skippedJsScrapers[0].file}). P9TV strictly forbids arbitrary JavaScript execution and only installs safe HTTPS JSON manifests (Stremio / P9TV protocol).`,
+        error: `Blocked: All Nuvio provider URLs inside "${repoName}" failed HTTPS / SSRF host security checks.`,
       };
     }
     return {
       ok: false,
       error:
-        'No valid HTTPS JSON add-on manifests found inside this repository (only non-HTTPS, missing manifestUrl/transportUrl, or executable links were present).',
+        'No valid HTTPS add-on manifests or Nuvio CommonJS scrapers found inside this repository JSON.',
     };
   }
+
+  const isNuvioRepo = plugins.length === 0 && nuvioEntries.length > 0;
+  const finalPlugins = isNuvioRepo ? nuvioEntries : plugins;
 
   const warnings: string[] = [];
   if (skippedBinaryPlugins.length > 0) {
@@ -1216,16 +1243,16 @@ export async function fetchPluginRepository(
       `Security filter skipped ${skippedBinaryPlugins.length} compiled CloudStream .cs3/.jar extension(s) in "${repoName}".`
     );
   }
-  if (skippedJsScrapers.length > 0) {
+  if (isNuvioRepo) {
     warnings.push(
-      `Security filter skipped ${skippedJsScrapers.length} executable .js scraper entry/entries in "${repoName}".`
+      `Nuvio JavaScript repository detected (${nuvioEntries.length} providers). Added disabled by default — review and grant explicit consent in Main profile settings to execute providers inside P9TV's isolated QuickJS WASM + opaque iframe sandbox.`
     );
   }
 
   const repoDesc =
     typeof rootObj.description === 'string' && rootObj.description.trim()
       ? rootObj.description.trim()
-      : `${plugins.length} plugin manifest${plugins.length === 1 ? '' : 's'} available`;
+      : `${finalPlugins.length} ${isNuvioRepo ? 'Nuvio sandboxed provider' : 'plugin manifest'}${finalPlugins.length === 1 ? '' : 's'} available`;
 
   return {
     ok: true,
@@ -1235,11 +1262,175 @@ export async function fetchPluginRepository(
       name: repoName,
       url: resolvedUrl,
       description: repoDesc,
+      kind: isNuvioRepo ? 'nuvio-js' : 'stremio-json',
+      enabled: !isNuvioRepo,
+      consentGranted: !isNuvioRepo,
       addedAt: Date.now(),
       lastSyncedAt: Date.now(),
-      plugins,
+      plugins: finalPlugins,
     },
   };
+}
+
+const nuvioSourceCache = new Map<string, string>();
+
+/**
+ * Validates and sanitizes an untrusted stream object returned from the QuickJS Nuvio sandbox.
+ * Rejects non-HTTPS (when requireHttps is true), private IPs, and javascript:/data:/file: URIs.
+ */
+export function sanitizeNuvioStreamCandidate(
+  raw: Record<string, unknown>,
+  providerLabel: string,
+  requireHttps = true
+): StreamSource | null {
+  const rawUrl = String(raw.url || raw.link || raw.file || '').trim();
+  if (!rawUrl || rawUrl.length > 2048) return null;
+
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return null;
+  }
+
+  if (parsed.protocol !== 'https:' && !(!requireHttps && parsed.protocol === 'http:')) {
+    return null;
+  }
+  if (parsed.username || parsed.password || isDisallowedIpLiteral(parsed.hostname)) {
+    return null;
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host.endsWith('firebaseio.com') ||
+    host.endsWith('firebaseapp.com') ||
+    host.endsWith('googleapis.com')
+  ) {
+    return null;
+  }
+
+  const stripHtml = (s: string) => s.replace(/<[^>]+>/g, '').replace(/[\r\n\t]+/g, ' ').trim();
+  const titleParts = [
+    typeof raw.source === 'string' ? stripHtml(raw.source) : '',
+    typeof raw.name === 'string' ? stripHtml(raw.name) : '',
+    typeof raw.title === 'string' ? stripHtml(raw.title) : '',
+    typeof raw.quality === 'string' ? stripHtml(raw.quality) : '',
+    typeof raw.size === 'string' ? stripHtml(raw.size) : '',
+  ].filter(Boolean);
+  const label = redactSensitiveText(
+    (titleParts.join(' • ') || `${providerLabel} Stream`).slice(0, 140)
+  );
+
+  const qHint = `${typeof raw.quality === 'string' ? raw.quality : ''} ${label}`;
+  const quality: StreamSource['quality'] = /4k|2160/i.test(qHint)
+    ? '4K HDR'
+    : /1080/i.test(qHint)
+    ? '1080p'
+    : /720/i.test(qHint)
+    ? '720p'
+    : 'Auto';
+
+  const cleanHeaders = sanitizePluginRequestHeaders(raw.headers);
+  const isHls = /\.m3u8(\?|$)/i.test(parsed.pathname + parsed.search) || String(raw.type || '').toLowerCase() === 'hls';
+
+  const subs: SubtitleTrack[] = Array.isArray(raw.subtitles)
+    ? (raw.subtitles as Array<Record<string, unknown>>)
+        .slice(0, 15)
+        .filter((s) => typeof s?.url === 'string' && String(s.url).startsWith('https://'))
+        .map((s, idx) => {
+          const lang = String(s.lang || 'eng').slice(0, 16);
+          return {
+            id: `nuvio-sub-${idx}-${lang}`,
+            label: `${formatSubtitleLanguage(lang)} (${providerLabel})`,
+            language: lang,
+            src: String(s.url).trim(),
+          };
+        })
+    : [];
+
+  return {
+    id: `nuvio-${providerLabel.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${Math.random()
+      .toString(36)
+      .slice(2, 7)}`,
+    label,
+    quality,
+    url: parsed.toString(),
+    streamKind: isHls ? 'hls' : 'direct',
+    mimeType: isHls ? 'application/x-mpegURL' : undefined,
+    providerName: `${providerLabel} (Nuvio Sandbox)`,
+    verified: false,
+    headers: Object.keys(cleanHeaders).length > 0 ? cleanHeaders : undefined,
+    subtitles: subs.length > 0 ? subs : undefined,
+  };
+}
+
+/**
+ * Executes enabled, explicitly consented Nuvio JS-scraper providers ON DEMAND inside
+ * P9TV's Double-Isolated QuickJS WASM + opaque iframe sandbox. Never executes in background.
+ */
+export async function fetchNuvioRepositoryStreams(
+  item: { id: number; title: string; mediaType: MediaType },
+  repositories: PluginRepository[] | undefined,
+  seasonNumber?: number,
+  episodeNumber?: number,
+  requireHttps = true
+): Promise<StreamSource[]> {
+  const activeProviders: Array<{ repo: PluginRepository; plug: RepoPluginEntry }> = [];
+  for (const repo of repositories || []) {
+    if (repo.kind !== 'nuvio-js' || !repo.consentGranted || !repo.enabled) continue;
+    for (const plug of repo.plugins) {
+      if (plug.kind !== 'nuvio-js' || plug.enabled === false) continue;
+      if (plug.supportedTypes && !plug.supportedTypes.includes(item.mediaType)) continue;
+      activeProviders.push({ repo, plug });
+    }
+  }
+
+  if (activeProviders.length === 0) return [];
+
+  // Run in bounded batches of 3 on demand so Android TV / phones never spike memory
+  const limited = activeProviders.slice(0, 9);
+  const collected: StreamSource[] = [];
+
+  for (let i = 0; i < limited.length; i += 3) {
+    const batch = limited.slice(i, i + 3);
+    await Promise.all(
+      batch.map(async ({ plug }) => {
+        try {
+          let code = nuvioSourceCache.get(plug.manifestUrl);
+          if (!code) {
+            const res = await executeHardenedPluginHttp({
+              url: plug.manifestUrl,
+              method: 'GET',
+              headers: { Accept: 'application/javascript, text/plain, */*' },
+            });
+            if (!res.ok || !res.body || res.body.length > PLUGIN_MAX_SCRIPT_BYTES) return;
+            code = res.body;
+            nuvioSourceCache.set(plug.manifestUrl, code);
+          }
+
+          const out = await runNuvioProviderInSandbox({
+            code,
+            tmdbId: String(item.id),
+            mediaType: item.mediaType,
+            season: item.mediaType === 'tv' ? seasonNumber ?? 1 : null,
+            episode: item.mediaType === 'tv' ? episodeNumber ?? 1 : null,
+          });
+
+          for (const rawRow of out.streams.slice(0, 30)) {
+            const sanitized = sanitizeNuvioStreamCandidate(rawRow, plug.name, requireHttps);
+            if (sanitized) collected.push(sanitized);
+          }
+        } catch {
+          // Isolate per-provider failures cleanly without affecting P9TV or other add-ons
+        }
+      })
+    );
+  }
+
+  return collected;
 }
 
 export interface CrossDeviceSyncPayload {

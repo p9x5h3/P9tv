@@ -15,6 +15,8 @@ contextBridge.exposeInMainWorld('p9tvDesktop', {
     return () => ipcRenderer.removeListener('p9tv:update-progress', listener);
   },
   httpRequest: (opts) => ipcRenderer.invoke('p9tv:http-request', opts),
+  pluginHttpRequest: (opts) => ipcRenderer.invoke('p9tv:plugin-http-request', opts),
+  getSandboxWasm: () => ipcRenderer.invoke('p9tv:get-sandbox-wasm'),
   consumeDeepLink: () => ipcRenderer.invoke('p9tv:consume-deep-link'),
   onDeepLink: (cb) => {
     const listener = (_evt, url) => cb(url);

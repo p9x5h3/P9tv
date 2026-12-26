@@ -246,6 +246,9 @@ interface AppContextValue {
     repoId: string
   ) => Promise<{ ok: boolean; message: string; warnings?: string[] }>;
   removePluginRepository: (repoId: string) => void;
+  grantRepositoryConsent: (repoId: string) => void;
+  toggleRepositoryEnabled: (repoId: string) => void;
+  toggleRepoPluginEnabled: (repoId: string, manifestUrl: string) => void;
   exportSyncBundle: () => string;
   importSyncBundle: (raw: string) => { ok: boolean; message: string };
 
@@ -1754,19 +1757,40 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         return { ok: false, message };
       }
       const existingRepos = account.settings.integrations.repositories || [];
+      const priorRepo = existingRepos.find((r) => r.url === res.repository!.url);
+      const savedRepo: PluginRepository =
+        res.repository.kind === 'nuvio-js'
+          ? {
+              ...res.repository,
+              id: priorRepo?.id || res.repository.id,
+              enabled: false,
+              consentGranted: false,
+              consentGrantedAt: undefined,
+            }
+          : res.repository;
+
       const nextRepos: PluginRepository[] = [
-        res.repository,
+        savedRepo,
         ...existingRepos.filter((r) => r.url !== res.repository!.url),
       ];
       updateSettings('integrations', { repositories: nextRepos });
       pushToast({
-        title: `Added repository "${res.repository.name}"`,
-        description: `${res.repository.plugins.length} plugins synced across all profiles.`,
-        variant: 'success',
+        title:
+          savedRepo.kind === 'nuvio-js'
+            ? `Loaded "${savedRepo.name}" (Disabled Pending Consent)`
+            : `Added repository "${savedRepo.name}"`,
+        description:
+          savedRepo.kind === 'nuvio-js'
+            ? `${savedRepo.plugins.length} sandboxed Nuvio providers ready. Review & grant consent to enable.`
+            : `${savedRepo.plugins.length} plugins synced across all profiles.`,
+        variant: savedRepo.kind === 'nuvio-js' ? 'warning' : 'success',
       });
       return {
         ok: true,
-        message: `Loaded "${res.repository.name}" (${res.repository.plugins.length} plugin${res.repository.plugins.length === 1 ? '' : 's'}).`,
+        message:
+          savedRepo.kind === 'nuvio-js'
+            ? `Loaded "${savedRepo.name}" (${savedRepo.plugins.length} Nuvio providers). Disabled until you confirm consent below.`
+            : `Loaded "${savedRepo.name}" (${savedRepo.plugins.length} plugin${savedRepo.plugins.length === 1 ? '' : 's'}).`,
         warnings: res.warnings,
       };
     },
@@ -1796,11 +1820,30 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         pushToast({ title: 'Repository Refresh Failed', description: message, variant: 'error' });
         return { ok: false, message };
       }
-      const nextRepos = (account.settings.integrations.repositories || []).map((r) =>
-        r.id === repoId
-          ? { ...res.repository!, id: target.id, addedAt: target.addedAt }
-          : r
-      );
+      const nextRepos = (account.settings.integrations.repositories || []).map((r) => {
+        if (r.id !== repoId) return r;
+        const priorEnabledMap = new Map(
+          r.plugins.map((p) => [p.manifestUrl, p.enabled !== false] as const)
+        );
+        return {
+          ...res.repository!,
+          id: target.id,
+          addedAt: target.addedAt,
+          enabled:
+            res.repository!.kind === 'nuvio-js'
+              ? Boolean(target.consentGranted && target.enabled)
+              : target.enabled ?? true,
+          consentGranted:
+            res.repository!.kind === 'nuvio-js' ? Boolean(target.consentGranted) : true,
+          consentGrantedAt: target.consentGrantedAt,
+          plugins: res.repository!.plugins.map((p) => ({
+            ...p,
+            enabled: priorEnabledMap.has(p.manifestUrl)
+              ? priorEnabledMap.get(p.manifestUrl)
+              : p.enabled,
+          })),
+        };
+      });
       updateSettings('integrations', { repositories: nextRepos });
       const message = `Refreshed "${target.name}" (${res.repository.plugins.length} plugin${res.repository.plugins.length === 1 ? '' : 's'}).`;
       pushToast({ title: 'Repository Refreshed', description: message, variant: 'success' });
@@ -1823,6 +1866,62 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       pushToast({ title: 'Removed plugin repository across all profiles', variant: 'info' });
     },
     [account, activeProfile, updateSettings, pushToast]
+  );
+
+  const grantRepositoryConsent = useCallback(
+    (repoId: string) => {
+      if (!account || !activeProfile?.isMain) return;
+      let grantedName = '';
+      const nextRepos = (account.settings.integrations.repositories || []).map((r) => {
+        if (r.id !== repoId) return r;
+        grantedName = r.name;
+        return {
+          ...r,
+          consentGranted: true,
+          consentGrantedAt: Date.now(),
+          enabled: true,
+        };
+      });
+      updateSettings('integrations', { repositories: nextRepos });
+      if (grantedName) {
+        pushToast({
+          title: `Enabled "${grantedName}" in Sandbox`,
+          description: 'Double-isolated QuickJS WASM + SSRF firewall active for on-demand stream scans.',
+          variant: 'success',
+        });
+      }
+    },
+    [account, activeProfile, updateSettings, pushToast]
+  );
+
+  const toggleRepositoryEnabled = useCallback(
+    (repoId: string) => {
+      if (!account || !activeProfile?.isMain) return;
+      const nextRepos = (account.settings.integrations.repositories || []).map((r) => {
+        if (r.id !== repoId) return r;
+        if (r.kind === 'nuvio-js' && !r.consentGranted) return r;
+        return { ...r, enabled: !r.enabled };
+      });
+      updateSettings('integrations', { repositories: nextRepos });
+    },
+    [account, activeProfile, updateSettings]
+  );
+
+  const toggleRepoPluginEnabled = useCallback(
+    (repoId: string, manifestUrl: string) => {
+      if (!account || !activeProfile?.isMain) return;
+      const nextRepos = (account.settings.integrations.repositories || []).map((r) => {
+        if (r.id !== repoId) return r;
+        return {
+          ...r,
+          plugins: r.plugins.map((p) =>
+            p.manifestUrl === manifestUrl ? { ...p, enabled: p.enabled === false } : p
+          ),
+        };
+      });
+      updateSettings('integrations', { repositories: nextRepos });
+    },
+    [account, activeProfile, updateSettings]
   );
 
   const exportSyncBundle = useCallback(() => {
@@ -1858,7 +1957,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const mergedRepos = [...(account.settings.integrations.repositories || [])];
       for (const r of payload.repositories) {
         if (!mergedRepos.some((ex) => ex.url === r.url)) {
-          mergedRepos.push(r);
+          // Imported JS repositories require explicit consent on this device before running
+          mergedRepos.push(
+            r.kind === 'nuvio-js'
+              ? { ...r, enabled: false, consentGranted: false, consentGrantedAt: undefined }
+              : r
+          );
         }
       }
       commitAccount({
@@ -2322,6 +2426,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     addPluginRepository,
     refreshPluginRepository,
     removePluginRepository,
+    grantRepositoryConsent,
+    toggleRepositoryEnabled,
+    toggleRepoPluginEnabled,
     exportSyncBundle,
     importSyncBundle,
     homeCatalog,

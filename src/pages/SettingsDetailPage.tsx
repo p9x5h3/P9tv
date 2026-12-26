@@ -114,6 +114,9 @@ export function SettingsDetailPage({ category }: { category: SettingsCategoryId 
     addPluginRepository,
     refreshPluginRepository,
     removePluginRepository,
+    grantRepositoryConsent,
+    toggleRepositoryEnabled,
+    toggleRepoPluginEnabled,
     exportSyncBundle,
     importSyncBundle,
     availableUpdate,
@@ -153,6 +156,7 @@ export function SettingsDetailPage({ category }: { category: SettingsCategoryId 
   } | null>(null);
   const [repoRefreshingId, setRepoRefreshingId] = useState<string | null>(null);
   const [repoInstallingUrl, setRepoInstallingUrl] = useState<string | null>(null);
+  const [consentPromptRepoId, setConsentPromptRepoId] = useState<string | null>(null);
   const [syncInput, setSyncInput] = useState('');
   const [syncGeneratedCode, setSyncGeneratedCode] = useState('');
   const [updateServerUrl, setUpdateServerUrl] = useState(() => getSavedUpdateServerUrl());
@@ -1356,116 +1360,253 @@ export function SettingsDetailPage({ category }: { category: SettingsCategoryId 
 
                 {(settings.integrations.repositories || []).length > 0 ? (
                   <div className="space-y-3">
-                    {(settings.integrations.repositories || []).map((repo) => (
-                      <div
-                        key={repo.id}
-                        className="rounded-2xl border border-white/10 bg-[#09090B]/70 p-4 space-y-3"
-                      >
-                        <div className="flex flex-wrap items-start justify-between gap-2">
-                          <div className="min-w-0">
-                            <p className="text-sm font-bold text-white">{repo.name}</p>
-                            <p className="truncate font-mono text-[11px] text-[#A1A1AA]">
-                              {redactAddonUrl(repo.url)}
-                            </p>
-                          </div>
-                          {isMain && (
-                            <div className="flex items-center gap-2">
-                              <button
-                                type="button"
-                                disabled={repoRefreshingId === repo.id}
-                                onClick={async () => {
-                                  setRepoRefreshingId(repo.id);
-                                  const res = await refreshPluginRepository(repo.id);
-                                  setRepoRefreshingId(null);
-                                  setRepoFeedback(res);
-                                }}
-                                className="tv-focusable inline-flex items-center gap-1 rounded-lg border border-white/10 bg-[#171116] px-2.5 py-1 text-[11px] font-semibold text-white hover:border-p9-accent disabled:opacity-50"
-                              >
-                                <RefreshCw
-                                  className={`h-3 w-3 ${
-                                    repoRefreshingId === repo.id ? 'animate-spin' : ''
-                                  }`}
-                                />
-                                {repoRefreshingId === repo.id ? 'Refreshing...' : 'Refresh'}
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  removePluginRepository(repo.id);
-                                  setRepoFeedback({
-                                    ok: true,
-                                    message: `Removed repository "${repo.name}".`,
-                                  });
-                                }}
-                                aria-label={`Remove ${repo.name}`}
-                                className="tv-focusable rounded-lg border border-white/10 bg-[#171116] p-1.5 text-[#A1A1AA] hover:text-p9-accent"
-                              >
-                                <Trash2 className="h-3.5 w-3.5" />
-                              </button>
-                            </div>
-                          )}
-                        </div>
+                    {(settings.integrations.repositories || []).map((repo) => {
+                      const isNuvioRepo = repo.kind === 'nuvio-js';
+                      const awaitingConsent = isNuvioRepo && !repo.consentGranted;
+                      const showingConsentBox = consentPromptRepoId === repo.id;
+                      const enabledProviderCount = repo.plugins.filter((p) => p.enabled !== false).length;
 
-                        <div className="grid gap-2 sm:grid-cols-2">
-                          {repo.plugins.map((plug) => {
-                            const alreadyInstalled = settings.integrations.sharedAddons.some(
-                              (a) =>
-                                a.manifest.manifestUrl === plug.manifestUrl ||
-                                a.manifest.id === plug.id
-                            );
-                            const isInstalling = repoInstallingUrl === plug.manifestUrl;
-                            return (
-                              <div
-                                key={`${repo.id}-${plug.manifestUrl}`}
-                                className="flex items-center justify-between gap-2 rounded-xl border border-white/10 bg-[#171116]/80 p-2.5"
-                              >
-                                <div className="min-w-0">
-                                  <p className="truncate text-xs font-bold text-white">
-                                    {plug.name}{' '}
-                                    {plug.version && (
-                                      <span className="font-mono text-[10px] text-[#A1A1AA]">
-                                        v{plug.version}
-                                      </span>
-                                    )}
-                                  </p>
-                                  <p className="truncate text-[11px] text-[#A1A1AA]">
-                                    {plug.description || plug.publisher || 'HTTPS Plugin'}
-                                  </p>
-                                </div>
-                                {isMain && (
-                                  <button
-                                    type="button"
-                                    disabled={alreadyInstalled || isInstalling}
-                                    onClick={async () => {
-                                      setRepoInstallingUrl(plug.manifestUrl);
-                                      const res = await installAddonFromUrl(
-                                        plug.manifestUrl,
-                                        false
-                                      );
-                                      setRepoInstallingUrl(null);
-                                      if (!res.ok) setLastBlockedUrl(plug.manifestUrl);
-                                      setAddonFeedback(res);
-                                      setRepoFeedback(res);
-                                    }}
-                                    className={`tv-focusable shrink-0 rounded-lg px-2.5 py-1.5 text-[11px] font-bold ${
-                                      alreadyInstalled
-                                        ? 'bg-emerald-500/20 text-emerald-300'
-                                        : 'bg-p9-accent text-white hover:brightness-110 disabled:opacity-50'
+                      return (
+                        <div
+                          key={repo.id}
+                          className="rounded-2xl border border-white/10 bg-[#09090B]/70 p-4 space-y-3"
+                        >
+                          <div className="flex flex-wrap items-start justify-between gap-2">
+                            <div className="min-w-0">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <p className="text-sm font-bold text-white">{repo.name}</p>
+                                {isNuvioRepo ? (
+                                  <span
+                                    className={`rounded-full px-2 py-0.5 text-[10px] font-bold uppercase ${
+                                      awaitingConsent
+                                        ? 'border border-amber-500/40 bg-amber-500/15 text-amber-300'
+                                        : repo.enabled
+                                        ? 'border border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                                        : 'border border-white/15 bg-white/5 text-[#A1A1AA]'
                                     }`}
                                   >
-                                    {alreadyInstalled
-                                      ? 'Installed'
-                                      : isInstalling
-                                      ? 'Installing...'
-                                      : 'Install'}
-                                  </button>
+                                    {awaitingConsent
+                                      ? 'Nuvio Sandbox • Consent Required'
+                                      : repo.enabled
+                                      ? `Sandboxed Active (${enabledProviderCount}/${repo.plugins.length})`
+                                      : 'Nuvio Sandbox • Disabled'}
+                                  </span>
+                                ) : (
+                                  <span className="rounded-full border border-emerald-500/35 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-bold uppercase text-emerald-300">
+                                    Stremio JSON
+                                  </span>
                                 )}
                               </div>
-                            );
-                          })}
+                              <p className="truncate font-mono text-[11px] text-[#A1A1AA]">
+                                {redactAddonUrl(repo.url)}
+                              </p>
+                            </div>
+                            {isMain && (
+                              <div className="flex flex-wrap items-center gap-2">
+                                {isNuvioRepo && repo.consentGranted && (
+                                  <ToggleSwitch
+                                    label={`Enable ${repo.name}`}
+                                    checked={Boolean(repo.enabled)}
+                                    onChange={() => toggleRepositoryEnabled(repo.id)}
+                                  />
+                                )}
+                                <button
+                                  type="button"
+                                  disabled={repoRefreshingId === repo.id}
+                                  onClick={async () => {
+                                    setRepoRefreshingId(repo.id);
+                                    const res = await refreshPluginRepository(repo.id);
+                                    setRepoRefreshingId(null);
+                                    setRepoFeedback(res);
+                                  }}
+                                  className="tv-focusable inline-flex items-center gap-1 rounded-lg border border-white/10 bg-[#171116] px-2.5 py-1 text-[11px] font-semibold text-white hover:border-p9-accent disabled:opacity-50"
+                                >
+                                  <RefreshCw
+                                    className={`h-3 w-3 ${
+                                      repoRefreshingId === repo.id ? 'animate-spin' : ''
+                                    }`}
+                                  />
+                                  {repoRefreshingId === repo.id ? 'Refreshing...' : 'Refresh'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    removePluginRepository(repo.id);
+                                    if (consentPromptRepoId === repo.id) {
+                                      setConsentPromptRepoId(null);
+                                    }
+                                    setRepoFeedback({
+                                      ok: true,
+                                      message: `Removed repository "${repo.name}".`,
+                                    });
+                                  }}
+                                  aria-label={`Remove ${repo.name}`}
+                                  className="tv-focusable rounded-lg border border-white/10 bg-[#171116] p-1.5 text-[#A1A1AA] hover:text-p9-accent"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              </div>
+                            )}
+                          </div>
+
+                          {/* Explicit User Consent Gate for Nuvio JS-Scraper Repositories */}
+                          {isNuvioRepo && awaitingConsent && (
+                            <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3.5 text-xs space-y-2.5">
+                              <div className="flex items-start gap-2 text-amber-200">
+                                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+                                <div>
+                                  <p className="font-bold text-white">
+                                    Explicit Consent Required Before Running Nuvio Providers
+                                  </p>
+                                  <p className="mt-0.5 text-[11px] text-amber-100/90">
+                                    This third-party repository runs CommonJS scrapers inside P9TV&apos;s Double-Isolated QuickJS WASM + opaque iframe sandbox with HTTPS-only SSRF protection. Firebase credentials, localStorage, device APIs, and local networks remain strictly blocked. Providers run only on demand when opening a title — never in the background.
+                                  </p>
+                                </div>
+                              </div>
+                              {isMain && !showingConsentBox && (
+                                <button
+                                  type="button"
+                                  onClick={() => setConsentPromptRepoId(repo.id)}
+                                  className="tv-focusable rounded-xl bg-amber-500 px-3.5 py-2 text-xs font-extrabold text-black hover:brightness-110"
+                                >
+                                  Review Security &amp; Enable Repository
+                                </button>
+                              )}
+                              {isMain && showingConsentBox && (
+                                <div className="rounded-xl border border-white/15 bg-[#09090B]/90 p-3 space-y-2 text-[11px] text-zinc-200">
+                                  <p className="font-bold text-white">
+                                    Confirm Nuvio Sandbox Execution for &quot;{repo.name}&quot;:
+                                  </p>
+                                  <ul className="list-disc pl-4 space-y-1 text-[#A1A1AA]">
+                                    <li>32 MiB memory cap &amp; 12s execution interrupt inside QuickJS WASM inside an opaque sandboxed frame.</li>
+                                    <li>HTTPS-only requests through P9TV&apos;s SSRF firewall (private IPs, LAN, loopback &amp; Firebase domains blocked).</li>
+                                    <li>External source streams are unverified; you can toggle or disable any provider at any time.</li>
+                                  </ul>
+                                  <div className="flex flex-wrap gap-2 pt-1">
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        grantRepositoryConsent(repo.id);
+                                        setConsentPromptRepoId(null);
+                                        setRepoFeedback({
+                                          ok: true,
+                                          message: `Consent confirmed and "${repo.name}" enabled inside P9TV's isolated sandbox.`,
+                                        });
+                                      }}
+                                      className="tv-focusable rounded-lg bg-p9-accent px-3.5 py-1.5 text-xs font-bold text-white hover:brightness-110"
+                                    >
+                                      I Understand — Enable Safely
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setConsentPromptRepoId(null)}
+                                      className="tv-focusable rounded-lg border border-white/15 bg-[#171116] px-3 py-1.5 text-xs font-semibold text-[#A1A1AA] hover:text-white"
+                                    >
+                                      Cancel
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+                          )}
+
+                          <div className="grid gap-2 sm:grid-cols-2">
+                            {repo.plugins.map((plug) => {
+                              if (isNuvioRepo) {
+                                const providerEnabled = plug.enabled !== false;
+                                return (
+                                  <div
+                                    key={`${repo.id}-${plug.manifestUrl}`}
+                                    className="flex items-center justify-between gap-2 rounded-xl border border-white/10 bg-[#171116]/80 p-2.5"
+                                  >
+                                    <div className="min-w-0">
+                                      <p className="truncate text-xs font-bold text-white">
+                                        {plug.name}{' '}
+                                        {plug.version && (
+                                          <span className="font-mono text-[10px] text-[#A1A1AA]">
+                                            v{plug.version}
+                                          </span>
+                                        )}
+                                      </p>
+                                      <p className="truncate text-[11px] text-[#A1A1AA]">
+                                        {plug.description || plug.publisher || 'Sandboxed Nuvio Provider'}
+                                      </p>
+                                    </div>
+                                    {isMain ? (
+                                      <ToggleSwitch
+                                        label={`Toggle ${plug.name}`}
+                                        disabled={!repo.consentGranted || !repo.enabled}
+                                        checked={Boolean(repo.consentGranted && repo.enabled && providerEnabled)}
+                                        onChange={() => toggleRepoPluginEnabled(repo.id, plug.manifestUrl)}
+                                      />
+                                    ) : (
+                                      <span className="text-[10px] font-semibold text-[#A1A1AA]">
+                                        {repo.consentGranted && repo.enabled && providerEnabled ? 'Active' : 'Off'}
+                                      </span>
+                                    )}
+                                  </div>
+                                );
+                              }
+
+                              const alreadyInstalled = settings.integrations.sharedAddons.some(
+                                (a) =>
+                                  a.manifest.manifestUrl === plug.manifestUrl ||
+                                  a.manifest.id === plug.id
+                              );
+                              const isInstalling = repoInstallingUrl === plug.manifestUrl;
+                              return (
+                                <div
+                                  key={`${repo.id}-${plug.manifestUrl}`}
+                                  className="flex items-center justify-between gap-2 rounded-xl border border-white/10 bg-[#171116]/80 p-2.5"
+                                >
+                                  <div className="min-w-0">
+                                    <p className="truncate text-xs font-bold text-white">
+                                      {plug.name}{' '}
+                                      {plug.version && (
+                                        <span className="font-mono text-[10px] text-[#A1A1AA]">
+                                          v{plug.version}
+                                        </span>
+                                      )}
+                                    </p>
+                                    <p className="truncate text-[11px] text-[#A1A1AA]">
+                                      {plug.description || plug.publisher || 'HTTPS Plugin'}
+                                    </p>
+                                  </div>
+                                  {isMain && (
+                                    <button
+                                      type="button"
+                                      disabled={alreadyInstalled || isInstalling}
+                                      onClick={async () => {
+                                        setRepoInstallingUrl(plug.manifestUrl);
+                                        const res = await installAddonFromUrl(
+                                          plug.manifestUrl,
+                                          false
+                                        );
+                                        setRepoInstallingUrl(null);
+                                        if (!res.ok) setLastBlockedUrl(plug.manifestUrl);
+                                        setAddonFeedback(res);
+                                        setRepoFeedback(res);
+                                      }}
+                                      className={`tv-focusable shrink-0 rounded-lg px-2.5 py-1.5 text-[11px] font-bold ${
+                                        alreadyInstalled
+                                          ? 'bg-emerald-500/20 text-emerald-300'
+                                          : 'bg-p9-accent text-white hover:brightness-110 disabled:opacity-50'
+                                      }`}
+                                    >
+                                      {alreadyInstalled
+                                        ? 'Installed'
+                                        : isInstalling
+                                        ? 'Installing...'
+                                        : 'Install'}
+                                    </button>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
                         </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 ) : (
                   <p className="text-xs text-[#A1A1AA]">

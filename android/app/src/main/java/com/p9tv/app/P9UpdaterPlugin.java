@@ -31,11 +31,21 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
+import java.net.Inet4Address;
+import java.net.Inet6Address;
+import java.net.InetAddress;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import javax.net.ssl.HttpsURLConnection;
 
 @CapacitorPlugin(name = "P9Updater")
 public class P9UpdaterPlugin extends Plugin {
@@ -444,6 +454,229 @@ public class P9UpdaterPlugin extends Plugin {
                 call.resolve(ret);
             } catch (Exception e) {
                 call.reject(e.getMessage());
+            } finally {
+                if (conn != null) {
+                    conn.disconnect();
+                }
+            }
+        });
+    }
+
+    private static final int PLUGIN_MAX_REDIRECTS = 5;
+    private static final int PLUGIN_MAX_BYTES = 2 * 1024 * 1024;
+    private static final Set<String> PLUGIN_ALLOWED_HEADERS = new HashSet<>(Arrays.asList(
+            "accept", "accept-language", "content-type", "referer", "origin",
+            "user-agent", "cookie", "x-requested-with", "range"
+    ));
+
+    private static boolean isDisallowedAddress(InetAddress addr) {
+        if (addr.isAnyLocalAddress()
+                || addr.isLoopbackAddress()
+                || addr.isLinkLocalAddress()
+                || addr.isSiteLocalAddress()
+                || addr.isMulticastAddress()) {
+            return true;
+        }
+        byte[] bytes = addr.getAddress();
+        if (addr instanceof Inet4Address && bytes.length == 4) {
+            int a = bytes[0] & 0xFF;
+            int b = bytes[1] & 0xFF;
+            int c = bytes[2] & 0xFF;
+            if (a == 0 || a == 10 || a == 127 || a >= 224) return true;
+            if (a == 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64.0.0/10
+            if (a == 169 && b == 254) return true; // Link-local / Metadata
+            if (a == 172 && b >= 16 && b <= 31) return true; // RFC1918
+            if (a == 192 && b == 0 && (c == 0 || c == 2)) return true;
+            if (a == 192 && b == 168) return true; // RFC1918
+            if (a == 198 && (b == 18 || b == 19 || (b == 51 && c == 100))) return true;
+            if (a == 203 && b == 0 && c == 113) return true;
+            return false;
+        }
+        if (addr instanceof Inet6Address && bytes.length == 16) {
+            int first = ((bytes[0] & 0xFF) << 8) | (bytes[1] & 0xFF);
+            if ((first & 0xFE00) == 0xFC00) return true; // ULA fc00::/7
+            if ((first & 0xFFC0) == 0xFE80) return true; // Link-local fe80::/10
+            if ((first & 0xFFC0) == 0xFEC0) return true; // Site-local fec0::/10
+            if ((first & 0xFF00) == 0xFF00) return true; // Multicast
+        }
+        return false;
+    }
+
+    private static URL validateAndResolvePluginUrl(String rawUrl) throws Exception {
+        String trimmed = rawUrl == null ? "" : rawUrl.trim();
+        if (trimmed.isEmpty() || trimmed.length() > 2048) {
+            throw new IllegalArgumentException("Blocked: Invalid or oversized plugin request URL.");
+        }
+        URL url = new URL(trimmed);
+        if (!"https".equalsIgnoreCase(url.getProtocol())) {
+            throw new IllegalArgumentException("Blocked: Plugin requests must use HTTPS.");
+        }
+        if (url.getUserInfo() != null && !url.getUserInfo().isEmpty()) {
+            throw new IllegalArgumentException("Blocked: URL credentials are disallowed.");
+        }
+        int port = url.getPort();
+        if (port != -1 && port != 443 && port != 8443) {
+            throw new IllegalArgumentException("Blocked: Disallowed port " + port);
+        }
+        String host = url.getHost() == null ? "" : url.getHost().toLowerCase().replaceAll("\\.+$", "");
+        if (host.isEmpty() || !host.contains(".")) {
+            throw new IllegalArgumentException("Blocked: Non-public host " + host);
+        }
+        if (host.equals("localhost")
+                || host.endsWith(".localhost")
+                || host.endsWith(".local")
+                || host.endsWith(".internal")
+                || host.endsWith(".lan")
+                || host.endsWith(".home")
+                || host.endsWith(".arpa")
+                || host.equals("firebaseio.com") || host.endsWith(".firebaseio.com")
+                || host.equals("firebaseapp.com") || host.endsWith(".firebaseapp.com")
+                || host.equals("firebasestorage.app") || host.endsWith(".firebasestorage.app")
+                || host.equals("firebase.com") || host.endsWith(".firebase.com")
+                || host.equals("web.app") || host.endsWith(".web.app")
+                || host.equals("googleapis.com") || host.endsWith(".googleapis.com")
+                || host.equals("accounts.google.com") || host.endsWith(".accounts.google.com")
+                || host.equals("metadata.google.internal")) {
+            throw new IllegalArgumentException("Blocked: Host is protected (" + host + ").");
+        }
+        InetAddress[] addresses = InetAddress.getAllByName(host);
+        if (addresses == null || addresses.length == 0) {
+            throw new IllegalArgumentException("Blocked: DNS lookup failed for " + host);
+        }
+        for (InetAddress addr : addresses) {
+            if (isDisallowedAddress(addr)) {
+                throw new IllegalArgumentException("Blocked SSRF target IP for " + host + " -> " + addr.getHostAddress());
+            }
+        }
+        return url;
+    }
+
+    /**
+     * SSRF-hardened HTTPS-only proxy dedicated to sandboxed Nuvio plugins.
+     * Revalidates URL, protected hosts, DNS resolutions, redirects, and enforces 2 MiB size limit.
+     */
+    @PluginMethod
+    public void pluginHttpRequest(PluginCall call) {
+        String targetUrl = call.getString("url", "");
+        String rawMethod = call.getString("method", "GET");
+        String method = ("POST".equalsIgnoreCase(rawMethod) || "HEAD".equalsIgnoreCase(rawMethod))
+                ? rawMethod.toUpperCase()
+                : "GET";
+        JSObject reqHeaders = call.getObject("headers", new JSObject());
+        String body = call.getString("body", null);
+
+        if (targetUrl == null || targetUrl.isEmpty()) {
+            call.reject("Missing url");
+            return;
+        }
+
+        executor.execute(() -> {
+            HttpsURLConnection conn = null;
+            try {
+                String currentUrl = targetUrl;
+                String currentMethod = method;
+                int status = 0;
+                String statusMsg = "";
+
+                for (int hops = 0; hops <= PLUGIN_MAX_REDIRECTS; hops++) {
+                    URL url = validateAndResolvePluginUrl(currentUrl);
+                    conn = (HttpsURLConnection) url.openConnection();
+                    conn.setInstanceFollowRedirects(false);
+                    conn.setAllowUserInteraction(false);
+                    conn.setUseCaches(false);
+                    conn.setRequestMethod(currentMethod);
+                    conn.setConnectTimeout(8000);
+                    conn.setReadTimeout(10000);
+                    conn.setRequestProperty("Accept", "text/html,application/xhtml+xml,application/json,text/plain,*/*");
+                    conn.setRequestProperty("User-Agent", "P9TV-PluginSandbox/1.0");
+
+                    if (reqHeaders != null) {
+                        Iterator<String> keys = reqHeaders.keys();
+                        while (keys.hasNext()) {
+                            String k = keys.next();
+                            String lower = k == null ? "" : k.trim().toLowerCase();
+                            if (!PLUGIN_ALLOWED_HEADERS.contains(lower)) continue;
+                            String val = reqHeaders.optString(k, "").replaceAll("[\\r\\n]", " ").trim();
+                            if (!val.isEmpty()) {
+                                conn.setRequestProperty(lower, val.length() > 2048 ? val.substring(0, 2048) : val);
+                            }
+                        }
+                    }
+
+                    if (body != null && "POST".equals(currentMethod) && hops == 0) {
+                        conn.setDoOutput(true);
+                        byte[] out = body.getBytes(StandardCharsets.UTF_8);
+                        try (java.io.OutputStream os = conn.getOutputStream()) {
+                            os.write(out);
+                        }
+                    }
+
+                    status = conn.getResponseCode();
+                    statusMsg = conn.getResponseMessage() != null ? conn.getResponseMessage() : "";
+                    if (status >= 300 && status < 400) {
+                        String loc = conn.getHeaderField("Location");
+                        conn.disconnect();
+                        if (loc == null || loc.isEmpty()) {
+                            break;
+                        }
+                        if (hops >= PLUGIN_MAX_REDIRECTS) {
+                            throw new IllegalArgumentException("Blocked: Exceeded maximum redirects.");
+                        }
+                        currentUrl = new URL(url, loc).toString();
+                        currentMethod = "GET";
+                        continue;
+                    }
+                    break;
+                }
+
+                long contentLength = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N
+                        ? conn.getContentLengthLong()
+                        : conn.getContentLength();
+                if (contentLength > PLUGIN_MAX_BYTES) {
+                    throw new IllegalArgumentException("Blocked: Response exceeds 2 MiB size limit.");
+                }
+
+                JSObject respHeaders = new JSObject();
+                Map<String, List<String>> hdrFields = conn.getHeaderFields();
+                if (hdrFields != null) {
+                    for (Map.Entry<String, List<String>> entry : hdrFields.entrySet()) {
+                        String hk = entry.getKey();
+                        if (hk == null || "set-cookie".equalsIgnoreCase(hk)) continue;
+                        if (entry.getValue() != null && !entry.getValue().isEmpty()) {
+                            respHeaders.put(hk.toLowerCase(), String.join(", ", entry.getValue()));
+                        }
+                    }
+                }
+
+                InputStream stream = status >= 400 ? conn.getErrorStream() : conn.getInputStream();
+                String responseBody = "";
+                if (stream != null) {
+                    try (InputStream is = new BufferedInputStream(stream);
+                         ByteArrayOutputStream bos = new ByteArrayOutputStream()) {
+                        byte[] buf = new byte[8192];
+                        int n;
+                        int total = 0;
+                        while ((n = is.read(buf)) != -1) {
+                            total += n;
+                            if (total > PLUGIN_MAX_BYTES) {
+                                throw new IllegalArgumentException("Blocked: Response stream exceeded 2 MiB size limit.");
+                            }
+                            bos.write(buf, 0, n);
+                        }
+                        responseBody = bos.toString(StandardCharsets.UTF_8.name());
+                    }
+                }
+
+                JSObject ret = new JSObject();
+                ret.put("ok", status >= 200 && status < 300);
+                ret.put("status", status);
+                ret.put("statusText", statusMsg);
+                ret.put("url", currentUrl);
+                ret.put("headers", respHeaders);
+                ret.put("body", responseBody);
+                call.resolve(ret);
+            } catch (Exception e) {
+                call.reject(e.getMessage() != null ? e.getMessage() : "Plugin proxy error");
             } finally {
                 if (conn != null) {
                     conn.disconnect();

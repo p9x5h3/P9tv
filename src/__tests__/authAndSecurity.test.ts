@@ -558,7 +558,7 @@ describe('P9TV Plugin Repositories & Security Validation', () => {
     );
   });
 
-  it('detects Nuvio JavaScript-scraper repositories (Phisher/Yoru) and blocks arbitrary JS execution clearly', async () => {
+  it('loads Nuvio JavaScript-scraper repositories (Phisher/Yoru) disabled by default pending explicit consent', async () => {
     const fetchMock = vi.fn(async () =>
       new Response(
         JSON.stringify({
@@ -594,13 +594,19 @@ describe('P9TV Plugin Repositories & Security Validation', () => {
       { requireHttps: true }
     );
 
-    expect(res.ok).toBe(false);
-    expect(res.error).toContain("Yoru's Repo");
-    expect(res.error).toContain('Nuvio JavaScript-scraper repository');
-    expect(res.error).toContain('providers/4khdhub.js');
+    expect(res.ok).toBe(true);
+    expect(res.repository?.name).toBe("Yoru's Repo");
+    expect(res.repository?.kind).toBe('nuvio-js');
+    expect(res.repository?.enabled).toBe(false);
+    expect(res.repository?.consentGranted).toBe(false);
+    expect(res.repository?.plugins).toHaveLength(2);
+    expect(res.repository?.plugins[0]?.manifestUrl).toBe(
+      'https://raw.githubusercontent.com/yoruix/nuvio-providers/refs/heads/main/providers/4khdhub.js'
+    );
+    expect(res.warnings?.[0]).toContain('QuickJS WASM + opaque iframe sandbox');
   });
 
-  it('keeps compatible HTTPS JSON entries and warns when hybrid repositories include .js scrapers', async () => {
+  it('prefers validated HTTPS Stremio JSON entries when a repository contains both JSON and .js links', async () => {
     const fetchMock = vi.fn(async () =>
       new Response(
         JSON.stringify({
@@ -612,8 +618,8 @@ describe('P9TV Plugin Repositories & Security Validation', () => {
               manifestUrl: 'https://subs.example.org/manifest.json',
             },
             {
-              id: 'unsafe.scraper',
-              name: 'Executable JS Scraper',
+              id: 'nuvio.scraper',
+              name: 'Nuvio Scraper',
               filename: 'providers/unsafe.js',
             },
           ],
@@ -629,9 +635,9 @@ describe('P9TV Plugin Repositories & Security Validation', () => {
     });
 
     expect(res.ok).toBe(true);
+    expect(res.repository?.kind).toBe('stremio-json');
     expect(res.repository?.plugins).toHaveLength(1);
     expect(res.repository?.plugins[0]?.id).toBe('safe.subs');
-    expect(res.warnings?.[0]).toContain('skipped 1 executable .js scraper');
   });
 
   it('returns explicit error messages for empty or non-HTTPS repository URLs instead of failing silently', async () => {

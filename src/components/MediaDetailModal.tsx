@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import {
+  fetchNuvioRepositoryStreams,
   fetchStremioAddonStreams,
   resolveAuthorizedStreamsForItem,
 } from '../services/addons';
@@ -81,17 +82,26 @@ export function MediaDetailModal() {
         setSeasonEpisodes([]);
       }
       const firstEp = full.seasons?.[0]?.episodes?.[0];
-      fetchStremioAddonStreams(
-        full,
-        account.settings.integrations.sharedAddons,
-        firstEp?.seasonNumber,
-        firstEp?.episodeNumber
-      )
-        .then((res) => {
+      Promise.all([
+        fetchStremioAddonStreams(
+          full,
+          account.settings.integrations.sharedAddons,
+          firstEp?.seasonNumber,
+          firstEp?.episodeNumber
+        ),
+        fetchNuvioRepositoryStreams(
+          full,
+          account.settings.integrations.repositories,
+          firstEp?.seasonNumber,
+          firstEp?.episodeNumber,
+          account.settings.integrations.requireHttpsManifests
+        ),
+      ])
+        .then(([stremioRes, nuvioStreams]) => {
           if (!cancelled) {
-            setAddonStreams(res.streams);
-            if (res.resolvedImdbId && !full.imdbId) {
-              setDetailed((prev) => (prev ? { ...prev, imdbId: res.resolvedImdbId } : prev));
+            setAddonStreams([...stremioRes.streams, ...nuvioStreams]);
+            if (stremioRes.resolvedImdbId && !full.imdbId) {
+              setDetailed((prev) => (prev ? { ...prev, imdbId: stremioRes.resolvedImdbId } : prev));
             }
           }
         })
@@ -649,13 +659,24 @@ export function MediaDetailModal() {
                       key={ep.id}
                       type="button"
                       onClick={async () => {
-                        const epRes = await fetchStremioAddonStreams(
-                          item,
-                          account.settings.integrations.sharedAddons,
-                          ep.seasonNumber,
-                          ep.episodeNumber
+                        const [epRes, nuvioEpStreams] = await Promise.all([
+                          fetchStremioAddonStreams(
+                            item,
+                            account.settings.integrations.sharedAddons,
+                            ep.seasonNumber,
+                            ep.episodeNumber
+                          ),
+                          fetchNuvioRepositoryStreams(
+                            item,
+                            account.settings.integrations.repositories,
+                            ep.seasonNumber,
+                            ep.episodeNumber,
+                            account.settings.integrations.requireHttpsManifests
+                          ),
+                        ]);
+                        const epPlayable = [...epRes.streams, ...nuvioEpStreams].filter((s) =>
+                          Boolean(s.url)
                         );
-                        const epPlayable = epRes.streams.filter((s) => Boolean(s.url));
                         startPlayback(
                           { ...item, authorizedStreams: epPlayable },
                           {

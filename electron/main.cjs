@@ -1,8 +1,10 @@
 const { app, BrowserWindow, shell, ipcMain } = require('electron');
 const crypto = require('crypto');
+const dns = require('dns');
 const fs = require('fs');
 const http = require('http');
 const https = require('https');
+const net = require('net');
 const path = require('path');
 
 const isDev = !app.isPackaged;
@@ -377,6 +379,252 @@ ipcMain.handle('p9tv:http-request', (_evt, opts) => {
   const method = String(opts?.method || 'GET').toUpperCase();
   const bodyStr = typeof opts?.body === 'string' ? opts.body : null;
   return doElectronHttpRequest(targetUrl, method, bodyStr, 5);
+});
+
+const PLUGIN_PROXY_TIMEOUT_MS = 10000;
+const PLUGIN_PROXY_MAX_BYTES = 2 * 1024 * 1024;
+const PLUGIN_PROXY_MAX_REDIRECTS = 5;
+const PLUGIN_ALLOWED_HEADERS = new Set([
+  'accept',
+  'accept-language',
+  'content-type',
+  'referer',
+  'origin',
+  'user-agent',
+  'cookie',
+  'x-requested-with',
+  'range',
+]);
+
+function isDisallowedPluginIp(rawIp) {
+  const clean = String(rawIp || '').trim().toLowerCase().replace(/^\[|\]$/g, '').split('%')[0];
+  if (!clean) return true;
+  if (net.isIPv4(clean)) {
+    const [a, b, c] = clean.split('.').map(Number);
+    if (a === 0 || a === 10 || a === 127 || a >= 224) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 0 && (c === 0 || c === 2)) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 198 && (b === 18 || b === 19 || (b === 51 && c === 100))) return true;
+    if (a === 203 && b === 0 && c === 113) return true;
+    return false;
+  }
+  if (net.isIPv6(clean)) {
+    if (clean === '::' || clean === '::1' || clean === '0:0:0:0:0:0:0:1' || clean === '0:0:0:0:0:0:0:0') {
+      return true;
+    }
+    if (clean.startsWith('::ffff:')) {
+      const rest = clean.slice('::ffff:'.length);
+      if (net.isIPv4(rest)) return isDisallowedPluginIp(rest);
+      const parts = rest.split(':');
+      if (parts.length === 2 && parts.every((p) => /^[0-9a-f]{1,4}$/.test(p))) {
+        const hi = parseInt(parts[0], 16);
+        const lo = parseInt(parts[1], 16);
+        return isDisallowedPluginIp(`${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`);
+      }
+      return true;
+    }
+    const firstWord = parseInt(clean.split(':')[0] || '0', 16);
+    if ((firstWord & 0xfe00) === 0xfc00) return true;
+    if ((firstWord & 0xffc0) === 0xfe80) return true;
+    if ((firstWord & 0xffc0) === 0xfec0) return true;
+    if ((firstWord & 0xff00) === 0xff00) return true;
+    if (firstWord === 0) return true;
+    return false;
+  }
+  return true;
+}
+
+function validateAndNormalizePluginUrl(rawUrl) {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed || trimmed.length > 2048) {
+    throw new Error('Blocked: Invalid or oversized plugin request URL.');
+  }
+  const parsed = new URL(trimmed);
+  if (parsed.protocol !== 'https:') {
+    throw new Error(`Blocked: Plugin requests must use HTTPS (got ${parsed.protocol}).`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('Blocked: Embedded URL credentials are disallowed.');
+  }
+  if (parsed.port && parsed.port !== '443' && parsed.port !== '8443') {
+    throw new Error(`Blocked: Disallowed port ${parsed.port}.`);
+  }
+  const host = parsed.hostname.toLowerCase().replace(/\.+$/, '');
+  if (!host || !host.includes('.')) {
+    throw new Error(`Blocked: Non-public hostname "${host}".`);
+  }
+  if (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host.endsWith('.lan') ||
+    host.endsWith('.home') ||
+    host.endsWith('.arpa') ||
+    host === 'firebaseio.com' ||
+    host.endsWith('.firebaseio.com') ||
+    host === 'firebaseapp.com' ||
+    host.endsWith('.firebaseapp.com') ||
+    host === 'firebasestorage.app' ||
+    host.endsWith('.firebasestorage.app') ||
+    host === 'firebase.com' ||
+    host.endsWith('.firebase.com') ||
+    host === 'web.app' ||
+    host.endsWith('.web.app') ||
+    host === 'googleapis.com' ||
+    host.endsWith('.googleapis.com') ||
+    host === 'accounts.google.com' ||
+    host.endsWith('.accounts.google.com') ||
+    host === 'metadata.google.internal'
+  ) {
+    throw new Error(`Blocked: Host "${host}" is protected.`);
+  }
+  if (net.isIP(host) && isDisallowedPluginIp(host)) {
+    throw new Error(`Blocked SSRF target IP "${host}".`);
+  }
+  return parsed;
+}
+
+async function resolvePublicDnsAddresses(hostname) {
+  if (net.isIP(hostname)) {
+    if (isDisallowedPluginIp(hostname)) {
+      throw new Error(`Blocked SSRF IP "${hostname}".`);
+    }
+    return [{ address: hostname, family: net.isIPv6(hostname) ? 6 : 4 }];
+  }
+  const records = await dns.promises.lookup(hostname, { all: true, verbatim: true });
+  if (!records || records.length === 0) {
+    throw new Error(`DNS lookup returned no addresses for "${hostname}".`);
+  }
+  for (const rec of records) {
+    if (isDisallowedPluginIp(rec.address)) {
+      throw new Error(`Blocked SSRF DNS resolution for "${hostname}" -> ${rec.address}.`);
+    }
+  }
+  return records;
+}
+
+async function doHardenedPluginHttpRequest(targetUrl, method, rawHeaders, bodyStr, redirectsLeft = PLUGIN_PROXY_MAX_REDIRECTS) {
+  const parsed = validateAndNormalizePluginUrl(targetUrl);
+  const resolved = await resolvePublicDnsAddresses(parsed.hostname);
+  const pinned = resolved[0];
+  const safeMethod = method === 'POST' || method === 'HEAD' ? method : 'GET';
+
+  const headers = {
+    'User-Agent': 'P9TV-PluginSandbox/1.0',
+    Accept: 'text/html,application/xhtml+xml,application/json,text/plain,*/*',
+  };
+  if (rawHeaders && typeof rawHeaders === 'object') {
+    for (const [k, v] of Object.entries(rawHeaders)) {
+      const lower = String(k || '').trim().toLowerCase();
+      if (!PLUGIN_ALLOWED_HEADERS.has(lower)) continue;
+      const val = String(v ?? '').replace(/[\r\n]/g, ' ').trim().slice(0, 2048);
+      if (val) headers[lower] = val;
+    }
+  }
+  if (bodyStr && safeMethod === 'POST') {
+    headers['content-length'] = String(Buffer.byteLength(bodyStr, 'utf8'));
+  }
+
+  return new Promise((resolve, reject) => {
+    const req = https.request(
+      parsed,
+      {
+        method: safeMethod,
+        headers,
+        timeout: PLUGIN_PROXY_TIMEOUT_MS,
+        // Pin socket connection strictly to the validated public DNS address (blocks DNS rebinding)
+        lookup: (_hostname, opts, cb) => {
+          if (opts && opts.all) {
+            cb(null, [{ address: pinned.address, family: pinned.family }]);
+          } else {
+            cb(null, pinned.address, pinned.family);
+          }
+        },
+      },
+      (res) => {
+        const status = res.statusCode || 500;
+        if (status >= 300 && status < 400 && res.headers.location) {
+          res.resume();
+          if (redirectsLeft <= 0) {
+            reject(new Error('Blocked: Exceeded maximum redirects (5).'));
+            return;
+          }
+          const nextUrl = new URL(res.headers.location, parsed).toString();
+          doHardenedPluginHttpRequest(nextUrl, 'GET', headers, null, redirectsLeft - 1).then(
+            resolve,
+            reject
+          );
+          return;
+        }
+
+        const contentLen = Number(res.headers['content-length'] || 0);
+        if (contentLen > PLUGIN_PROXY_MAX_BYTES) {
+          req.destroy(new Error(`Blocked: Response size ${contentLen} exceeds 2 MiB limit.`));
+          return;
+        }
+
+        const chunks = [];
+        let totalBytes = 0;
+        let overflowed = false;
+        res.on('data', (chunk) => {
+          totalBytes += chunk.length;
+          if (totalBytes > PLUGIN_PROXY_MAX_BYTES) {
+            overflowed = true;
+            req.destroy(new Error('Blocked: Response stream exceeded 2 MiB limit.'));
+            return;
+          }
+          chunks.push(chunk);
+        });
+        res.on('end', () => {
+          if (overflowed) return;
+          const flatHeaders = {};
+          for (const [hk, hv] of Object.entries(res.headers || {})) {
+            if (hk.toLowerCase() === 'set-cookie') continue; // Do not persist/leak cookies
+            flatHeaders[hk.toLowerCase()] = Array.isArray(hv) ? hv.join(', ') : String(hv || '');
+          }
+          resolve({
+            ok: status >= 200 && status < 300,
+            status,
+            statusText: res.statusMessage || '',
+            url: parsed.toString(),
+            headers: flatHeaders,
+            body: Buffer.concat(chunks).toString('utf8'),
+          });
+        });
+      }
+    );
+    req.on('timeout', () => {
+      req.destroy(new Error('Plugin HTTP request timed out (10s limit).'));
+    });
+    req.on('error', reject);
+    if (bodyStr && safeMethod === 'POST') {
+      req.write(bodyStr, 'utf8');
+    }
+    req.end();
+  });
+}
+
+ipcMain.handle('p9tv:plugin-http-request', (_evt, opts) => {
+  const targetUrl = String(opts?.url || '');
+  const method = String(opts?.method || 'GET').toUpperCase();
+  const headers = opts?.headers && typeof opts.headers === 'object' ? opts.headers : {};
+  const bodyStr = typeof opts?.body === 'string' ? opts.body : null;
+  return doHardenedPluginHttpRequest(targetUrl, method, headers, bodyStr, PLUGIN_PROXY_MAX_REDIRECTS);
+});
+
+ipcMain.handle('p9tv:get-sandbox-wasm', () => {
+  const startHtml = resolveStartHtmlFile();
+  const activeWasm = path.join(path.dirname(startHtml), 'sandbox', 'quickjs.wasm');
+  const bundledWasm = path.join(__dirname, '../dist/sandbox/quickjs.wasm');
+  const targetPath = fs.existsSync(activeWasm) ? activeWasm : bundledWasm;
+  if (!fs.existsSync(targetPath)) {
+    throw new Error('QuickJS sandbox WASM binary not found.');
+  }
+  return fs.readFileSync(targetPath);
 });
 
 ipcMain.handle('p9tv:apply-ota-update', async (_evt, serverUrl) => {
