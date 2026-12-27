@@ -165,6 +165,7 @@ export interface Profile {
   myList: MediaItem[];
   continueWatching: ContinueWatchingItem[];
   watchHistory: WatchHistoryItem[];
+  recentSearches?: string[];
   preferences: ProfilePreferences;
   createdAt: number;
 }

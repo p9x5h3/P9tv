@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Building2, Film, Search, Sparkles, Tv, UserCheck, X } from 'lucide-react';
+import { Building2, Clock, Film, History, Search, Sparkles, Tv, UserCheck, X } from 'lucide-react';
 import { PosterCard } from '../components/MediaCard';
 import { useApp } from '../context/AppContext';
 import { POPULAR_COMPANIES, POPULAR_PLATFORMS } from '../data/platformsAndCompanies';
@@ -17,7 +17,16 @@ const SUGGESTED_QUERIES = [
 ];
 
 export function SearchPage() {
-  const { account, setView, openActorProfile, t } = useApp();
+  const {
+    account,
+    activeProfile,
+    setView,
+    openActorProfile,
+    addRecentSearch,
+    removeRecentSearch,
+    clearRecentSearches,
+    t,
+  } = useApp();
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<'all' | 'movie' | 'tv' | 'person'>('all');
   const [selectedGenre, setSelectedGenre] = useState<string>('All Genres');
@@ -50,6 +59,24 @@ export function SearchPage() {
   useEffect(() => {
     setPage(1);
   }, [query, filter, selectedGenre]);
+
+  useEffect(() => {
+    const clean = query.trim();
+    if (clean.length < 2) return;
+    const timer = setTimeout(() => {
+      addRecentSearch(clean);
+    }, 1400);
+    return () => clearTimeout(timer);
+  }, [query, addRecentSearch]);
+
+  const recentSearches = activeProfile?.recentSearches || [];
+
+  const recordCurrentQueryIfPresent = () => {
+    const clean = query.trim();
+    if (clean.length >= 2) {
+      addRecentSearch(clean);
+    }
+  };
 
   useEffect(() => {
     if (!account) return;
@@ -165,10 +192,19 @@ export function SearchPage() {
       </div>
 
       {/* Search Bar */}
-      <div className="relative">
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (query.trim()) {
+            addRecentSearch(query);
+          }
+        }}
+        className="relative"
+      >
         <Search className="pointer-events-none absolute left-4 top-1/2 h-5 w-5 -translate-y-1/2 text-[#A1A1AA]" />
         <input
           type="text"
+          enterKeyHint="search"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
           placeholder={t('search.placeholder')}
@@ -184,7 +220,54 @@ export function SearchPage() {
             <X className="h-4 w-4" />
           </button>
         )}
-      </div>
+      </form>
+
+      {/* Recent Searches */}
+      {recentSearches.length > 0 && (
+        <div className="space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-[#A1A1AA]">
+              <History className="h-3.5 w-3.5 text-p9-accent" />
+              <span>{t('search.recentSearches')}</span>
+            </div>
+            <button
+              type="button"
+              onClick={clearRecentSearches}
+              className="tv-focusable rounded-lg px-2 py-1 text-[11px] font-semibold text-[#A1A1AA] transition-colors hover:bg-white/5 hover:text-white"
+            >
+              {t('search.clearRecent')}
+            </button>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {recentSearches.map((term) => (
+              <div
+                key={term}
+                className="inline-flex items-center overflow-hidden rounded-full border border-white/10 bg-[#171116] transition-colors hover:border-p9-accent/60"
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    setQuery(term);
+                    addRecentSearch(term);
+                  }}
+                  className="tv-focusable inline-flex items-center gap-1.5 py-1.5 pl-3 pr-1.5 text-xs font-medium text-white hover:text-p9-accent"
+                >
+                  <Clock className="h-3 w-3 text-[#A1A1AA]" />
+                  <span className="max-w-[180px] truncate">{term}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => removeRecentSearch(term)}
+                  aria-label={`Remove ${term}`}
+                  className="tv-focusable flex items-center justify-center py-1.5 pl-1 pr-2.5 text-[#A1A1AA] hover:text-white"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* Filter Chips + Suggestions */}
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -218,7 +301,10 @@ export function SearchPage() {
             <button
               key={term}
               type="button"
-              onClick={() => setQuery(term)}
+              onClick={() => {
+                setQuery(term);
+                addRecentSearch(term);
+              }}
               className="tv-focusable rounded-full border border-white/10 bg-[#09090B] px-2.5 py-1 text-[11px] text-[#A1A1AA] hover:border-p9-accent/60 hover:text-white"
             >
               {term}
@@ -258,7 +344,7 @@ export function SearchPage() {
 
       {/* Matching Platforms & Studios */}
       {(matchingPlatforms.length > 0 || matchingCompanies.length > 0) && (
-        <div className="grid gap-4 md:grid-cols-2">
+        <div onClickCapture={recordCurrentQueryIfPresent} className="grid gap-4 md:grid-cols-2">
           {matchingPlatforms.length > 0 && (
             <div className="rounded-2xl border border-white/10 bg-[#171116] p-4">
               <div className="mb-3 flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-[#A1A1AA]">
@@ -313,7 +399,7 @@ export function SearchPage() {
             </h2>
             <span className="text-xs text-[#A1A1AA]">Click any actor to view all their movies, shows &amp; anime</span>
           </div>
-          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          <div onClickCapture={recordCurrentQueryIfPresent} className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
             {people.slice(0, 9).map((person) => {
               const photo = getTmdbPosterUrl(person.profilePath, 'w342');
               return (
@@ -366,7 +452,7 @@ export function SearchPage() {
               <span className="text-xs text-[#A1A1AA]">Loading filmography...</span>
             )}
           </div>
-          <div className="flex flex-wrap gap-4">
+          <div onClickCapture={recordCurrentQueryIfPresent} className="flex flex-wrap gap-4">
             {topActorCredits.map((item) => (
               <PosterCard
                 key={`act-${item.mediaType}-${item.id}-${item.title}`}
@@ -438,7 +524,7 @@ export function SearchPage() {
           </div>
 
           {results.length > 0 ? (
-            <div className="space-y-6">
+            <div onClickCapture={recordCurrentQueryIfPresent} className="space-y-6">
               <div className="flex flex-wrap gap-4">
                 {results.map((item) => (
                   <PosterCard key={`${item.mediaType}-${item.id}`} item={item} />

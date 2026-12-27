@@ -294,6 +294,7 @@ export function createMainProfile(username: string): Profile {
     myList: [],
     continueWatching: createInitialSeedContinueWatching(),
     watchHistory: [],
+    recentSearches: [],
     preferences: {
       preferredGenres: ['Sci-Fi', 'Thriller', 'Drama'],
       maturityFilter: 'all',
@@ -341,6 +342,7 @@ class LocalProfileCacheStore {
           },
           profiles: (acc.profiles || []).map((p) => ({
             ...p,
+            recentSearches: Array.isArray(p.recentSearches) ? p.recentSearches : [],
             continueWatching: (p.continueWatching || []).filter(
               (c) =>
                 !(

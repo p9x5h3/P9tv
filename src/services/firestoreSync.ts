@@ -80,6 +80,10 @@ export function sanitizeProfileForFirestore(profile: Profile): Profile {
     myList: (profile.myList || []).slice(0, 200),
     continueWatching: (profile.continueWatching || []).slice(0, 100),
     watchHistory: (profile.watchHistory || []).slice(0, 200),
+    recentSearches: (profile.recentSearches || [])
+      .map((s) => (typeof s === 'string' ? s.trim().slice(0, 80) : ''))
+      .filter(Boolean)
+      .slice(0, 12),
     preferences: profile.preferences || { preferredGenres: [], maturityFilter: 'all' },
     createdAt: Number(profile.createdAt || Date.now()),
   };

@@ -223,6 +223,9 @@ interface AppContextValue {
   }) => void;
   logWatchHistory: (entry: WatchHistoryItem) => void;
   clearWatchHistory: () => void;
+  addRecentSearch: (term: string) => void;
+  removeRecentSearch: (term: string) => void;
+  clearRecentSearches: () => void;
 
   // Settings & Security-First Shared Add-ons
   updateSettings: <K extends keyof AccountAllSettings>(
@@ -1270,6 +1273,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         myList: [],
         continueWatching: [],
         watchHistory: [],
+        recentSearches: [],
         preferences: {
           preferredGenres: [],
           maturityFilter: 'all',
@@ -1600,6 +1604,47 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     updateActiveProfile((p) => ({ ...p, watchHistory: [] }));
     pushToast({ title: 'Cleared profile watch history', variant: 'info' });
   }, [updateActiveProfile, pushToast]);
+
+  const addRecentSearch = useCallback(
+    (term: string) => {
+      const clean = term.trim().slice(0, 80);
+      if (!clean) return;
+      if (
+        activeProfile?.recentSearches &&
+        activeProfile.recentSearches[0] === clean
+      ) {
+        return;
+      }
+      updateActiveProfile((p) => {
+        const existing = p.recentSearches || [];
+        const deduped = existing.filter(
+          (item) => item.toLowerCase() !== clean.toLowerCase()
+        );
+        return {
+          ...p,
+          recentSearches: [clean, ...deduped].slice(0, 10),
+        };
+      });
+    },
+    [activeProfile?.recentSearches, updateActiveProfile]
+  );
+
+  const removeRecentSearch = useCallback(
+    (term: string) => {
+      const target = term.trim().toLowerCase();
+      updateActiveProfile((p) => ({
+        ...p,
+        recentSearches: (p.recentSearches || []).filter(
+          (item) => item.toLowerCase() !== target
+        ),
+      }));
+    },
+    [updateActiveProfile]
+  );
+
+  const clearRecentSearches = useCallback(() => {
+    updateActiveProfile((p) => ({ ...p, recentSearches: [] }));
+  }, [updateActiveProfile]);
 
   // Settings
   const updateSettings = useCallback(
@@ -2438,6 +2483,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     markAsWatched,
     logWatchHistory,
     clearWatchHistory,
+    addRecentSearch,
+    removeRecentSearch,
+    clearRecentSearches,
     updateSettings,
     installAddonFromUrl,
     installAddonFromJson,

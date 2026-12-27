@@ -51,6 +51,8 @@ export type TranslationKey =
   | 'search.browseByGenre'
   | 'search.loadMore'
   | 'search.noResults'
+  | 'search.recentSearches'
+  | 'search.clearRecent'
   | 'library.titleSuffix'
   | 'library.subtitle'
   | 'library.myList'
@@ -199,6 +201,8 @@ const EN: Dict = {
   'search.browseByGenre': 'Browse by Genre',
   'search.loadMore': 'Load More Titles',
   'search.noResults': 'No matching movies or TV shows found.',
+  'search.recentSearches': 'Recent Searches',
+  'search.clearRecent': 'Clear All',
   'library.titleSuffix': 'Library',
   'library.subtitle': 'Saved titles, playback progress, and watch history for this profile.',
   'library.myList': 'My List',
@@ -346,6 +350,8 @@ const AR: Dict = {
   'search.browseByGenre': 'تصفح حسب التصنيف',
   'search.loadMore': 'تحميل المزيد',
   'search.noResults': 'لم يتم العثور على أفلام أو مسلسلات مطابقة.',
+  'search.recentSearches': 'عمليات البحث الأخيرة',
+  'search.clearRecent': 'مسح الكل',
   'library.titleSuffix': 'مكتبة',
   'library.subtitle': 'العناوين المحفوظة وتقدم المشاهدة والسجل الخاص بهذا الملف.',
   'library.myList': 'قائمتي',
@@ -493,6 +499,8 @@ const JA: Dict = {
   'search.browseByGenre': 'ジャンルから探す',
   'search.loadMore': 'もっと読み込む',
   'search.noResults': '一致する映画や番組が見つかりません。',
+  'search.recentSearches': '最近の検索',
+  'search.clearRecent': 'すべて消去',
   'library.titleSuffix': 'ライブラリ',
   'library.subtitle': '保存済み作品、再生進捗、視聴履歴。',
   'library.myList': 'マイリスト',
@@ -641,6 +649,8 @@ const ES: Dict = {
   'search.browseByGenre': 'Explorar por género',
   'search.loadMore': 'Cargar más títulos',
   'search.noResults': 'No se encontraron películas ni series.',
+  'search.recentSearches': 'Búsquedas recientes',
+  'search.clearRecent': 'Borrar todo',
   'library.titleSuffix': 'Biblioteca',
   'library.subtitle': 'Títulos guardados, progreso e historial de este perfil.',
   'library.myList': 'Mi lista',
@@ -785,6 +795,8 @@ const FR: Dict = {
   'search.actors': 'Acteurs & Créateurs',
   'search.browseByGenre': 'Parcourir par genre',
   'search.loadMore': 'Charger plus',
+  'search.recentSearches': 'Recherches récentes',
+  'search.clearRecent': 'Tout effacer',
   'library.titleSuffix': 'Bibliothèque',
   'library.myList': 'Ma liste',
   'library.continue': 'Continuer',
@@ -884,6 +896,8 @@ const DE: Dict = {
   'search.tvShows': 'Serien',
   'search.actors': 'Schauspieler & Crew',
   'search.browseByGenre': 'Nach Genre filtern',
+  'search.recentSearches': 'Letzte Suchanfragen',
+  'search.clearRecent': 'Alle löschen',
   'profile.switch': 'Profil wechseln',
   'profile.signOut': 'Abmelden',
   'profile.settingsHeading': 'Einstellungen',
@@ -965,6 +979,8 @@ const PT: Dict = {
   'search.movies': 'Filmes',
   'search.tvShows': 'Séries',
   'search.actors': 'Atores e Criadores',
+  'search.recentSearches': 'Buscas recentes',
+  'search.clearRecent': 'Limpar tudo',
   'profile.switch': 'Trocar perfil',
   'profile.signOut': 'Sair',
   'profile.settingsHeading': 'Configurações',
@@ -1037,6 +1053,8 @@ const KO: Dict = {
   'search.movies': '영화',
   'search.tvShows': 'TV 시리즈',
   'search.actors': '배우 & 제작진',
+  'search.recentSearches': '최근 검색어',
+  'search.clearRecent': '모두 지우기',
   'profile.switch': '프로필 전환',
   'profile.signOut': '로그아웃',
   'profile.settingsHeading': '설정 및 기본 설정',
@@ -1109,6 +1127,8 @@ const TR: Dict = {
   'search.movies': 'Filmler',
   'search.tvShows': 'Diziler',
   'search.actors': 'Oyuncular ve Yaratıcılar',
+  'search.recentSearches': 'Son Aramalar',
+  'search.clearRecent': 'Tümünü Temizle',
   'profile.switch': 'Profil Değiştir',
   'profile.signOut': 'Çıkış Yap',
   'profile.settingsHeading': 'Ayarlar ve Tercihler',
