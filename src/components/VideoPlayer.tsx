@@ -115,6 +115,7 @@ export function VideoPlayer() {
     sendWatchPartyChat,
     sendWatchPartyReaction,
     syncWatchPartyPlayback,
+    setLastNuvioDiscoveryReport,
   } = useApp();
 
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -357,10 +358,26 @@ export function VideoPlayer() {
         acc.settings.integrations.repositories,
         sess.seasonNumber,
         sess.episodeNumber,
-        acc.settings.integrations.requireHttpsManifests
+        acc.settings.integrations.requireHttpsManifests,
+        {
+          globalEnabled: acc.settings.integrations.nuvioPluginsEnabled !== false,
+          onProgress: (partialStreams, partialReport) => {
+            if (cancelled) return;
+            setLastNuvioDiscoveryReport(partialReport);
+            if (partialStreams.length > 0) {
+              setExtraAddonSources((prev) => {
+                const keptStremio = prev.filter((s) => s.sourceCategory !== 'nuvio-plugin');
+                return [...keptStremio, ...partialStreams.filter((s) => Boolean(s.url || s.externalUrl))];
+              });
+            }
+          },
+        }
       ),
-    ]).then(([res, nuvioStreams]) => {
-      const merged = [...res.streams, ...nuvioStreams].filter((s) =>
+    ]).then(([res, nuvioRes]) => {
+      if (!cancelled) {
+        setLastNuvioDiscoveryReport(nuvioRes.report);
+      }
+      const merged = [...res.streams, ...nuvioRes.streams].filter((s) =>
         Boolean(s.url || s.externalUrl)
       );
       if (!cancelled && merged.length > 0) {
@@ -1459,27 +1476,58 @@ export function VideoPlayer() {
                   <X className="h-4 w-4" />
                 </button>
               </div>
-              <div className="space-y-2">
-                {allAvailableSources.map((src) => (
-                  <button
-                    key={src.id}
-                    type="button"
-                    onClick={() => handleSelectSource(src)}
-                    className={`tv-focusable flex w-full items-center justify-between rounded-2xl px-4 py-3 text-left text-xs sm:text-sm ${
-                      activeSource?.id === src.id
-                        ? 'bg-p9-accent text-white font-bold'
-                        : 'bg-[#09090B] text-[#A1A1AA] hover:text-white'
-                    }`}
-                  >
-                    <div className="min-w-0 pr-2">
-                      <p className="truncate">{src.label}</p>
-                      <p className="truncate text-[11px] opacity-80">{src.providerName}</p>
-                    </div>
-                    <span className="shrink-0 rounded-lg bg-black/35 px-2.5 py-1 text-[11px] font-bold">
-                      {src.quality}
-                    </span>
-                  </button>
-                ))}
+              <div className="space-y-3">
+                {(() => {
+                  const stremioList = allAvailableSources.filter(
+                    (s) => s.sourceCategory !== 'nuvio-plugin'
+                  );
+                  const nuvioList = allAvailableSources.filter(
+                    (s) => s.sourceCategory === 'nuvio-plugin'
+                  );
+                  const renderBtn = (src: StreamSource) => (
+                    <button
+                      key={src.id}
+                      type="button"
+                      onClick={() => handleSelectSource(src)}
+                      className={`tv-focusable flex w-full items-center justify-between rounded-2xl px-4 py-3 text-left text-xs sm:text-sm ${
+                        activeSource?.id === src.id
+                          ? 'bg-p9-accent text-white font-bold'
+                          : 'bg-[#09090B] text-[#A1A1AA] hover:text-white'
+                      }`}
+                    >
+                      <div className="min-w-0 pr-2">
+                        <p className="truncate">{src.label}</p>
+                        <p className="truncate text-[11px] opacity-80">
+                          {src.pluginName || src.providerName}
+                          {src.repositoryName ? ` • ${src.repositoryName}` : ''}
+                        </p>
+                      </div>
+                      <span className="shrink-0 rounded-lg bg-black/35 px-2.5 py-1 text-[11px] font-bold">
+                        {src.quality}
+                      </span>
+                    </button>
+                  );
+                  return (
+                    <>
+                      {stremioList.length > 0 && (
+                        <div className="space-y-1.5">
+                          <p className="text-[10px] font-bold uppercase tracking-wider text-[#A1A1AA]">
+                            Stremio JSON Add-ons ({stremioList.length})
+                          </p>
+                          <div className="space-y-1.5">{stremioList.map(renderBtn)}</div>
+                        </div>
+                      )}
+                      {nuvioList.length > 0 && (
+                        <div className="space-y-1.5 border-t border-white/10 pt-2.5">
+                          <p className="text-[10px] font-bold uppercase tracking-wider text-emerald-300">
+                            Sandboxed Nuvio Plugins ({nuvioList.length})
+                          </p>
+                          <div className="space-y-1.5">{nuvioList.map(renderBtn)}</div>
+                        </div>
+                      )}
+                    </>
+                  );
+                })()}
               </div>
             </div>
           )}

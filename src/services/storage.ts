@@ -264,6 +264,7 @@ export function createDefaultSettings(username: string): AccountAllSettings {
     integrations: {
       requireHttpsManifests: true,
       verifiedPublishersOnly: false,
+      nuvioPluginsEnabled: true,
       sharedAddons: BUILTIN_VERIFIED_ADDONS,
       repositories: [],
     },
@@ -331,8 +332,11 @@ class LocalProfileCacheStore {
           settings: {
             ...acc.settings,
             integrations: {
-              ...acc.settings?.integrations,
+              requireHttpsManifests: acc.settings?.integrations?.requireHttpsManifests ?? true,
+              verifiedPublishersOnly: acc.settings?.integrations?.verifiedPublishersOnly ?? false,
+              nuvioPluginsEnabled: acc.settings?.integrations?.nuvioPluginsEnabled ?? true,
               sharedAddons: existingAddons,
+              repositories: acc.settings?.integrations?.repositories || [],
             },
           },
           profiles: (acc.profiles || []).map((p) => ({

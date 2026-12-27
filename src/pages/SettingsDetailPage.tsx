@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import {
+  Activity,
   AlertTriangle,
   ArrowLeft,
   ArrowUpCircle,
@@ -27,7 +28,7 @@ import {
 } from 'lucide-react';
 import { APP_LANGUAGES } from '../i18n/translations';
 import { useApp } from '../context/AppContext';
-import { redactAddonUrl } from '../services/addons';
+import { fetchNuvioRepositoryStreams, redactAddonUrl } from '../services/addons';
 import {
   listAuthorizedDevices,
   revokeAuthorizedDevice,
@@ -117,6 +118,9 @@ export function SettingsDetailPage({ category }: { category: SettingsCategoryId 
     grantRepositoryConsent,
     toggleRepositoryEnabled,
     toggleRepoPluginEnabled,
+    toggleGlobalNuvioPlugins,
+    lastNuvioDiscoveryReport,
+    setLastNuvioDiscoveryReport,
     exportSyncBundle,
     importSyncBundle,
     availableUpdate,
@@ -157,6 +161,7 @@ export function SettingsDetailPage({ category }: { category: SettingsCategoryId 
   const [repoRefreshingId, setRepoRefreshingId] = useState<string | null>(null);
   const [repoInstallingUrl, setRepoInstallingUrl] = useState<string | null>(null);
   const [consentPromptRepoId, setConsentPromptRepoId] = useState<string | null>(null);
+  const [diagTestBusy, setDiagTestBusy] = useState(false);
   const [syncInput, setSyncInput] = useState('');
   const [syncGeneratedCode, setSyncGeneratedCode] = useState('');
   const [updateServerUrl, setUpdateServerUrl] = useState(() => getSavedUpdateServerUrl());
@@ -1142,6 +1147,23 @@ export function SettingsDetailPage({ category }: { category: SettingsCategoryId 
                     }
                   />
                 </div>
+
+                <div className="flex items-center justify-between gap-4 rounded-2xl border border-white/10 bg-[#09090B] p-4">
+                  <div>
+                    <p className="text-sm font-bold text-white">
+                      Enable Sandboxed Nuvio Plugin Repositories (Global)
+                    </p>
+                    <p className="text-xs text-[#A1A1AA]">
+                      Master switch across all profiles for consented Nuvio repositories executing in QuickJS WASM + opaque iframe isolation.
+                    </p>
+                  </div>
+                  <ToggleSwitch
+                    label="Enable Sandboxed Nuvio Plugin Repositories (Global)"
+                    disabled={!isMain}
+                    checked={settings.integrations.nuvioPluginsEnabled !== false}
+                    onChange={(v) => toggleGlobalNuvioPlugins(v)}
+                  />
+                </div>
               </div>
 
               {/* Install New Add-on (Main Profile Only) */}
@@ -1611,6 +1633,149 @@ export function SettingsDetailPage({ category }: { category: SettingsCategoryId 
                 ) : (
                   <p className="text-xs text-[#A1A1AA]">
                     No repositories added yet. Paste any HTTPS repository JSON link above — saved repositories propagate to all connected profiles on this device.
+                  </p>
+                )}
+              </div>
+
+              {/* Plugin Execution Diagnostics & Live Discovery Test */}
+              <div className="glass-panel rounded-3xl p-6 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-start gap-2.5">
+                    <Activity className="mt-0.5 h-5 w-5 shrink-0 text-p9-accent" />
+                    <div>
+                      <h2 className="text-base font-bold text-white">
+                        Nuvio Plugin Discovery Diagnostics
+                      </h2>
+                      <p className="text-xs text-[#A1A1AA]">
+                        Inspect which providers executed, returned stream counts, latency, HTTP proxy targets, and any sandbox or host errors.
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={diagTestBusy}
+                    onClick={async () => {
+                      setDiagTestBusy(true);
+                      const res = await fetchNuvioRepositoryStreams(
+                        {
+                          id: 550,
+                          title: 'Fight Club',
+                          imdbId: 'tt0137523',
+                          mediaType: 'movie',
+                          releaseYear: '1999',
+                        },
+                        settings.integrations.repositories,
+                        undefined,
+                        undefined,
+                        settings.integrations.requireHttpsManifests,
+                        {
+                          globalEnabled: settings.integrations.nuvioPluginsEnabled !== false,
+                          onProgress: (_streams, partial) => {
+                            setLastNuvioDiscoveryReport(partial);
+                          },
+                        }
+                      );
+                      setLastNuvioDiscoveryReport(res.report);
+                      setDiagTestBusy(false);
+                    }}
+                    className="tv-focusable inline-flex items-center gap-2 rounded-xl bg-p9-accent px-4 py-2 text-xs font-bold text-white hover:brightness-110 disabled:opacity-50"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${diagTestBusy ? 'animate-spin' : ''}`} />
+                    <span>{diagTestBusy ? 'Testing Providers...' : 'Test Enabled Providers (Fight Club)'}</span>
+                  </button>
+                </div>
+
+                {lastNuvioDiscoveryReport ? (
+                  <div className="space-y-3 rounded-2xl border border-white/10 bg-[#09090B] p-4 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-2.5">
+                      <div>
+                        <p className="font-bold text-white">
+                          Last Scan: {lastNuvioDiscoveryReport.mediaTitle} ({lastNuvioDiscoveryReport.mediaType.toUpperCase()})
+                        </p>
+                        <p className="font-mono text-[11px] text-[#A1A1AA]">
+                          TMDB #{lastNuvioDiscoveryReport.resolvedTmdbId}
+                          {lastNuvioDiscoveryReport.resolvedImdbId ? ` • ${lastNuvioDiscoveryReport.resolvedImdbId}` : ''}
+                          {lastNuvioDiscoveryReport.seasonNumber ? ` • S${lastNuvioDiscoveryReport.seasonNumber}E${lastNuvioDiscoveryReport.episodeNumber}` : ''}
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap gap-2 text-[11px]">
+                        <span className="rounded-lg border border-white/10 bg-[#171116] px-2.5 py-1 text-white">
+                          Global: <strong className={lastNuvioDiscoveryReport.globalEnabled ? 'text-emerald-300' : 'text-amber-300'}>{lastNuvioDiscoveryReport.globalEnabled ? 'ON' : 'OFF'}</strong>
+                        </span>
+                        <span className="rounded-lg border border-white/10 bg-[#171116] px-2.5 py-1 text-white">
+                          Repos: <strong>{lastNuvioDiscoveryReport.activeRepoCount}</strong>
+                        </span>
+                        <span className="rounded-lg border border-white/10 bg-[#171116] px-2.5 py-1 text-white">
+                          Total Streams: <strong className="text-emerald-300">{lastNuvioDiscoveryReport.totalStreamsReturned}</strong>
+                        </span>
+                      </div>
+                    </div>
+
+                    {lastNuvioDiscoveryReport.providers.length === 0 ? (
+                      <p className="text-[#A1A1AA]">
+                        No enabled providers ran in this scan (ensure Global Nuvio Plugins is ON and at least one repository is consented &amp; enabled).
+                      </p>
+                    ) : (
+                      <div className="max-h-72 space-y-2 overflow-y-auto pr-1">
+                        {lastNuvioDiscoveryReport.providers.map((diag) => (
+                          <div
+                            key={`settings-diag-${diag.repositoryId}-${diag.providerId}`}
+                            className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/10 bg-[#171116] px-3 py-2 text-[11px]"
+                          >
+                            <div className="min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="font-bold text-white">{diag.providerName}</span>
+                                <span className="rounded bg-white/5 px-1.5 py-0.5 text-[10px] text-[#A1A1AA]">
+                                  {diag.repositoryName}
+                                </span>
+                                {diag.durationMs > 0 && (
+                                  <span className="font-mono text-[10px] text-zinc-500">
+                                    {diag.durationMs}ms
+                                  </span>
+                                )}
+                              </div>
+                              {diag.error && (
+                                <p className="mt-0.5 truncate text-[11px] text-amber-300">
+                                  {diag.error}
+                                </p>
+                              )}
+                              {diag.httpTrace.length > 0 && (
+                                <p className="mt-0.5 truncate font-mono text-[10px] text-zinc-500">
+                                  HTTP:{' '}
+                                  {diag.httpTrace
+                                    .slice(0, 5)
+                                    .map((h) => `${h.host}(${h.status || 'ERR'})`)
+                                    .join(' → ')}
+                                </p>
+                              )}
+                            </div>
+                            <span
+                              className={`shrink-0 rounded-lg px-2 py-0.5 text-[10px] font-bold uppercase ${
+                                diag.status === 'success'
+                                  ? 'bg-emerald-500/20 text-emerald-300'
+                                  : diag.status === 'running'
+                                  ? 'bg-sky-500/20 text-sky-300'
+                                  : diag.status === 'timeout' || diag.status === 'error'
+                                  ? 'bg-red-500/20 text-red-300'
+                                  : 'bg-white/10 text-[#A1A1AA]'
+                              }`}
+                            >
+                              {diag.status === 'success'
+                                ? `${diag.sanitizedCount} stream${diag.sanitizedCount === 1 ? '' : 's'}`
+                                : diag.status === 'running'
+                                ? 'Running...'
+                                : diag.status === 'empty'
+                                ? '0 streams'
+                                : diag.status}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <p className="text-xs text-[#A1A1AA]">
+                    Open any movie/TV show or click &ldquo;Test Enabled Providers&rdquo; above to see live execution diagnostics per provider.
                   </p>
                 )}
               </div>

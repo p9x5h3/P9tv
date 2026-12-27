@@ -43,6 +43,15 @@ export interface RunQuickJsProviderParams {
 const GUEST_PRELUDE_JS = `
 (function() {
   var g = globalThis;
+  g.global = g;
+  g.process = {
+    env: {},
+    version: '',
+    platform: 'sandbox',
+    nextTick: function(fn) {
+      if (typeof fn === 'function') Promise.resolve().then(fn);
+    }
+  };
   var moduleObj = { exports: {} };
   g.module = moduleObj;
   g.exports = moduleObj.exports;
@@ -181,9 +190,35 @@ const GUEST_PRELUDE_JS = `
     log: function() { pushLog('log', arguments); },
     info: function() { pushLog('info', arguments); },
     warn: function() { pushLog('warn', arguments); },
-    error: function() { pushLog('error', arguments); }
+    error: function() { pushLog('error', arguments); },
+    debug: function() { pushLog('debug', arguments); }
   };
   g.__p9GetLogs = function() { return logs; };
+
+  function AbortControllerPoly() {
+    this.signal = { aborted: false, addEventListener: function() {}, removeEventListener: function() {} };
+  }
+  AbortControllerPoly.prototype.abort = function() { this.signal.aborted = true; };
+  g.AbortController = AbortControllerPoly;
+
+  function TextEncoderPoly() {}
+  TextEncoderPoly.prototype.encode = function(str) {
+    var s = unescape(encodeURIComponent(String(str || '')));
+    var out = new Uint8Array(s.length);
+    for (var i = 0; i < s.length; i++) out[i] = s.charCodeAt(i);
+    return out;
+  };
+  g.TextEncoder = TextEncoderPoly;
+
+  function TextDecoderPoly() {}
+  TextDecoderPoly.prototype.decode = function(buf) {
+    if (!buf) return '';
+    var u8 = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+    var s = '';
+    for (var i = 0; i < u8.length; i++) s += String.fromCharCode(u8[i]);
+    try { return decodeURIComponent(escape(s)); } catch (e) { return s; }
+  };
+  g.TextDecoder = TextDecoderPoly;
 
   g.require = function(id) {
     if (id === 'cheerio-without-node-native' || id === 'cheerio') {

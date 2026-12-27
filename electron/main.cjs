@@ -514,8 +514,8 @@ async function doHardenedPluginHttpRequest(targetUrl, method, rawHeaders, bodySt
   const safeMethod = method === 'POST' || method === 'HEAD' ? method : 'GET';
 
   const headers = {
-    'User-Agent': 'P9TV-PluginSandbox/1.0',
-    Accept: 'text/html,application/xhtml+xml,application/json,text/plain,*/*',
+    'user-agent': 'P9TV-PluginSandbox/1.0',
+    accept: 'text/html,application/xhtml+xml,application/json,text/plain,*/*',
   };
   if (rawHeaders && typeof rawHeaders === 'object') {
     for (const [k, v] of Object.entries(rawHeaders)) {

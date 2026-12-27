@@ -34,13 +34,24 @@ let httpSeq = 0;
 
 async function ensureQuickJsModule(wasmBytes: ArrayBuffer): Promise<QuickJSWASMModule> {
   if (cachedModule) return cachedModule;
+  const copiedBytes = new Uint8Array(wasmBytes).slice();
   const variant = {
     type: 'sync',
     importFFI: async () => QuickJSFFI,
     importModuleLoader: async () => (opts: Record<string, unknown> = {}) =>
       EmscriptenMod({
         ...opts,
-        wasmBinary: new Uint8Array(wasmBytes).slice().buffer,
+        locateFile: (file: string) => file,
+        wasmBinary: copiedBytes.buffer,
+        instantiateWasm: (
+          imports: WebAssembly.Imports,
+          successCallback: (instance: WebAssembly.Instance, module: WebAssembly.Module) => void
+        ) => {
+          void WebAssembly.instantiate(copiedBytes.buffer, imports).then((result) => {
+            successCallback(result.instance, result.module);
+          });
+          return {};
+        },
       }),
   } as unknown as QuickJSSyncVariant;
   cachedModule = await newQuickJSWASMModuleFromVariant(variant);

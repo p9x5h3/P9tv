@@ -8,6 +8,8 @@ import {
 } from '../services/pluginProxyPolicy';
 import { executeHardenedPluginHttp } from '../services/pluginProxy';
 
+import type { NuvioHttpTraceEntry } from '../types';
+
 let cachedWasmBytes: ArrayBuffer | null = null;
 
 async function loadQuickJsWasmBytes(): Promise<ArrayBuffer> {
@@ -27,12 +29,18 @@ async function loadQuickJsWasmBytes(): Promise<ArrayBuffer> {
     }
   }
 
-  const res = await fetch('./sandbox/quickjs.wasm', { credentials: 'omit' });
-  if (!res.ok) {
-    throw new Error(`Failed to load QuickJS sandbox WASM (${res.status}).`);
+  for (const candidate of ['./sandbox/quickjs.wasm', 'sandbox/quickjs.wasm', '/sandbox/quickjs.wasm']) {
+    try {
+      const res = await fetch(candidate, { credentials: 'omit' });
+      if (res.ok) {
+        cachedWasmBytes = await res.arrayBuffer();
+        return cachedWasmBytes;
+      }
+    } catch {
+      // try next path
+    }
   }
-  cachedWasmBytes = await res.arrayBuffer();
-  return cachedWasmBytes;
+  throw new Error('Failed to load QuickJS sandbox WASM binary from app bundle.');
 }
 
 /**
@@ -68,12 +76,22 @@ export interface RunNuvioSandboxParams {
  */
 export async function runNuvioProviderInSandbox(
   params: RunNuvioSandboxParams
-): Promise<{ streams: Array<Record<string, unknown>>; error?: string }> {
+): Promise<{
+  streams: Array<Record<string, unknown>>;
+  error?: string;
+  httpTrace: NuvioHttpTraceEntry[];
+  durationMs: number;
+}> {
+  const startedAt = Date.now();
+  const httpTrace: NuvioHttpTraceEntry[] = [];
+
   if (typeof document === 'undefined' || typeof window === 'undefined') {
     // Fail closed if opaque browser iframe isolation cannot be established
     return {
       streams: [],
       error: 'Sandbox blocked: Opaque iframe boundary unavailable in this environment.',
+      httpTrace,
+      durationMs: Date.now() - startedAt,
     };
   }
 
@@ -81,10 +99,23 @@ export async function runNuvioProviderInSandbox(
     return {
       streams: [],
       error: `Blocked: Provider script exceeds ${Math.round(PLUGIN_MAX_SCRIPT_BYTES / 1024)} KiB limit.`,
+      httpTrace,
+      durationMs: Date.now() - startedAt,
     };
   }
 
-  const wasmBytes = await loadQuickJsWasmBytes();
+  let wasmBytes: ArrayBuffer;
+  try {
+    wasmBytes = await loadQuickJsWasmBytes();
+  } catch (err) {
+    return {
+      streams: [],
+      error: err instanceof Error ? err.message : 'Unable to load QuickJS WASM runtime.',
+      httpTrace,
+      durationMs: Date.now() - startedAt,
+    };
+  }
+
   const timeoutMs = params.execTimeoutMs ?? PLUGIN_EXEC_TIMEOUT_MS;
   const maxRequests = params.maxRequests ?? PLUGIN_MAX_REQUESTS_PER_CALL;
   const memoryLimitBytes = params.memoryLimitBytes ?? PLUGIN_MEMORY_LIMIT_BYTES;
@@ -101,12 +132,19 @@ export async function runNuvioProviderInSandbox(
     return {
       streams: [],
       error: 'Security invariant failed: Opaque iframe sandbox misconfigured.',
+      httpTrace,
+      durationMs: Date.now() - startedAt,
     };
   }
 
   iframe.srcdoc = buildOpaqueSandboxHtml(FRAME_BOOTSTRAP_CODE);
 
-  return new Promise<{ streams: Array<Record<string, unknown>>; error?: string }>((resolve) => {
+  return new Promise<{
+    streams: Array<Record<string, unknown>>;
+    error?: string;
+    httpTrace: NuvioHttpTraceEntry[];
+    durationMs: number;
+  }>((resolve) => {
     let settled = false;
     let started = false;
 
@@ -120,7 +158,12 @@ export async function runNuvioProviderInSandbox(
       if (settled) return;
       settled = true;
       cleanup();
-      resolve(res);
+      resolve({
+        streams: res.streams,
+        error: res.error,
+        httpTrace,
+        durationMs: Date.now() - startedAt,
+      });
     };
 
     const hardTimer = window.setTimeout(() => {
@@ -171,7 +214,21 @@ export async function runNuvioProviderInSandbox(
 
       if (data.type === 'http-request' && data.httpId && data.req) {
         const httpId = data.httpId;
+        const reqUrl = data.req.url;
         void executeHardenedPluginHttp(data.req).then((response) => {
+          let host = reqUrl;
+          try {
+            host = new URL(reqUrl).hostname;
+          } catch {
+            // keep raw label
+          }
+          if (httpTrace.length < 25) {
+            httpTrace.push({
+              host,
+              status: response.status,
+              error: response.error,
+            });
+          }
           if (settled || !iframe.contentWindow) return;
           iframe.contentWindow.postMessage(
             {

@@ -14,7 +14,11 @@ import {
   sanitizePluginRequestHeaders,
   validatePluginProxyUrl,
 } from '../services/pluginProxyPolicy';
-import { fetchNuvioRepositoryStreams, sanitizeNuvioStreamCandidate } from '../services/addons';
+import {
+  fetchNuvioRepositoryStreams,
+  resolveTmdbIdForMedia,
+  sanitizeNuvioStreamCandidate,
+} from '../services/addons';
 import type { PluginRepository } from '../types';
 
 let QuickJS: QuickJSWASMModule;
@@ -238,11 +242,17 @@ describe('P9TV Double-Isolated QuickJS Sandbox & SSRF Proxy Security', () => {
         quality: '2160p',
         headers: { Authorization: 'Bearer nope', Referer: 'https://4khdhub.example/' },
       },
-      '4KHDHub'
+      '4KHDHub',
+      true,
+      "Yoru's Repo"
     );
     expect(safe?.streamKind).toBe('hls');
     expect(safe?.quality).toBe('4K HDR');
     expect(safe?.verified).toBe(false);
+    expect(safe?.sourceCategory).toBe('nuvio-plugin');
+    expect(safe?.repositoryName).toBe("Yoru's Repo");
+    expect(safe?.pluginName).toBe('4KHDHub');
+    expect(safe?.providerName).toBe("4KHDHub (Yoru's Repo)");
     expect(safe?.label).toBe('4KHDHub • 2160p');
     expect(safe?.headers?.referer).toBe('https://4khdhub.example/');
     expect(safe?.headers?.authorization).toBeUndefined();
@@ -270,11 +280,84 @@ describe('P9TV Double-Isolated QuickJS Sandbox & SSRF Proxy Security', () => {
       ],
     };
 
-    const streams = await fetchNuvioRepositoryStreams(
+    const res = await fetchNuvioRepositoryStreams(
       { id: 550, title: 'Fight Club', mediaType: 'movie' },
       [unconsentedRepo]
     );
-    expect(streams).toEqual([]);
+    expect(res.streams).toEqual([]);
+    expect(res.report.activeRepoCount).toBe(0);
+    expect(res.report.providers).toEqual([]);
     expect(fetchSpy).not.toHaveBeenCalled();
+
+    // Global Nuvio toggle disabled must block execution even on consented repos
+    const consentedRepo: PluginRepository = { ...unconsentedRepo, consentGranted: true };
+    const globalOff = await fetchNuvioRepositoryStreams(
+      { id: 550, title: 'Fight Club', mediaType: 'movie' },
+      [consentedRepo],
+      undefined,
+      undefined,
+      true,
+      { globalEnabled: false }
+    );
+    expect(globalOff.streams).toEqual([]);
+    expect(globalOff.report.globalEnabled).toBe(false);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('resolves authoritative TMDB IDs for showcase/IMDb titles and runs >9 providers with diagnostics', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const u = String(input);
+        if (u.includes('v3-cinemeta.strem.io/meta/movie/tt15239678.json')) {
+          return new Response(
+            JSON.stringify({ meta: { id: 'tt15239678', moviedb_id: 693134, name: 'Dune: Part Two' } }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }
+        return new Response('Not Found', { status: 404 });
+      })
+    );
+
+    const resolved = await resolveTmdbIdForMedia({
+      id: 1001,
+      imdbId: 'tt15239678',
+      title: 'Dune: Part Two',
+      mediaType: 'movie',
+      isDemoFallback: true,
+    });
+    expect(resolved.tmdbId).toBe('693134');
+
+    // Verify all 12 enabled providers (beyond old 9-provider limit) execute/report in diagnostics
+    const plugins = Array.from({ length: 12 }, (_, idx) => ({
+      id: `prov-${idx + 1}`,
+      name: `Provider ${idx + 1}`,
+      manifestUrl: `https://cdn.example.org/p${idx + 1}.js`,
+      kind: 'nuvio-js' as const,
+      enabled: true,
+    }));
+    const largeRepo: PluginRepository = {
+      id: 'repo-large',
+      name: "Tapframe's Repo",
+      url: 'https://raw.githubusercontent.com/phisher98/nuvio-providers/main/manifest.json',
+      kind: 'nuvio-js',
+      enabled: true,
+      consentGranted: true,
+      addedAt: Date.now(),
+      lastSyncedAt: Date.now(),
+      plugins,
+    };
+
+    const diagRes = await fetchNuvioRepositoryStreams(
+      { id: 1001, imdbId: 'tt15239678', title: 'Dune: Part Two', mediaType: 'movie', isDemoFallback: true },
+      [largeRepo],
+      undefined,
+      undefined,
+      true,
+      { globalEnabled: true }
+    );
+    expect(diagRes.report.resolvedTmdbId).toBe('693134');
+    expect(diagRes.report.activeProviderCount).toBe(12);
+    expect(diagRes.report.providers).toHaveLength(12);
   });
 });

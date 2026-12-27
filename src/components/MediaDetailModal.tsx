@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
+  Activity,
   AlertCircle,
   Check,
   CheckCircle2,
@@ -8,6 +9,7 @@ import {
   Play,
   Plus,
   Radio,
+  RefreshCw,
   ShieldCheck,
   Star,
   Tv,
@@ -21,7 +23,7 @@ import {
   resolveAuthorizedStreamsForItem,
 } from '../services/addons';
 import { fetchMediaDetails, fetchSeasonEpisodes, getTmdbPosterUrl } from '../services/tmdb';
-import type { EpisodeItem, MediaItem, StreamSource } from '../types';
+import type { EpisodeItem, MediaItem, NuvioDiscoveryReport, StreamSource } from '../types';
 import { HorizontalShelf } from './HorizontalShelf';
 import { MediaArtwork } from './MediaArtwork';
 
@@ -38,6 +40,7 @@ export function MediaDetailModal() {
     markAsWatched,
     startPlayback,
     openWatchPartyModal,
+    setLastNuvioDiscoveryReport,
     t,
   } = useApp();
 
@@ -46,25 +49,46 @@ export function MediaDetailModal() {
   const [selectedSeason, setSelectedSeason] = useState(1);
   const [seasonEpisodes, setSeasonEpisodes] = useState<EpisodeItem[]>([]);
   const [loadingEpisodes, setLoadingEpisodes] = useState(false);
-  const [addonStreams, setAddonStreams] = useState<StreamSource[]>([]);
+  const [stremioStreams, setStremioStreams] = useState<StreamSource[]>([]);
+  const [nuvioStreams, setNuvioStreams] = useState<StreamSource[]>([]);
   const [scanningStreams, setScanningStreams] = useState(false);
-  const [selectedProvider, setSelectedProvider] = useState<string>('');
+  const [selectedStremioProvider, setSelectedStremioProvider] = useState<string>('');
+  const [selectedNuvioProvider, setSelectedNuvioProvider] = useState<string>('');
+  const [discoveryReport, setDiscoveryReport] = useState<NuvioDiscoveryReport | null>(null);
+  const [showDiagnostics, setShowDiagnostics] = useState(false);
+  const [rescanEpoch, setRescanEpoch] = useState(0);
   const [showTrailerPlayer, setShowTrailerPlayer] = useState(false);
   const [selectedTrailerIndex, setSelectedTrailerIndex] = useState(0);
+
+  const repoStateSignature = useMemo(() => {
+    const repos = account?.settings.integrations.repositories || [];
+    return `${account?.settings.integrations.nuvioPluginsEnabled !== false}::${repos
+      .map(
+        (r) =>
+          `${r.id}:${r.enabled ? 1 : 0}:${r.consentGranted ? 1 : 0}:${r.plugins
+            .filter((p) => p.enabled !== false)
+            .map((p) => p.id)
+            .join(',')}`
+      )
+      .join('|')}`;
+  }, [account?.settings.integrations.nuvioPluginsEnabled, account?.settings.integrations.repositories]);
 
   useEffect(() => {
     if (!selectedMedia || !account) {
       setDetailed(null);
       setSeasonEpisodes([]);
-      setAddonStreams([]);
+      setStremioStreams([]);
+      setNuvioStreams([]);
+      setDiscoveryReport(null);
       setScanningStreams(false);
       return;
     }
 
     let cancelled = false;
     setDetailed(selectedMedia);
-    setAddonStreams([]);
-    setSeasonEpisodes([]);
+    setStremioStreams([]);
+    setNuvioStreams([]);
+    setDiscoveryReport(null);
     setShowTrailerPlayer(false);
     setSelectedTrailerIndex(0);
     setLoading(true);
@@ -88,32 +112,55 @@ export function MediaDetailModal() {
           account.settings.integrations.sharedAddons,
           firstEp?.seasonNumber,
           firstEp?.episodeNumber
-        ),
+        ).then((stremioRes) => {
+          if (!cancelled) {
+            setStremioStreams(stremioRes.streams);
+            if (stremioRes.resolvedImdbId && !full.imdbId) {
+              setDetailed((prev) => (prev ? { ...prev, imdbId: stremioRes.resolvedImdbId } : prev));
+            }
+          }
+          return stremioRes;
+        }),
         fetchNuvioRepositoryStreams(
           full,
           account.settings.integrations.repositories,
           firstEp?.seasonNumber,
           firstEp?.episodeNumber,
-          account.settings.integrations.requireHttpsManifests
-        ),
-      ])
-        .then(([stremioRes, nuvioStreams]) => {
-          if (!cancelled) {
-            setAddonStreams([...stremioRes.streams, ...nuvioStreams]);
-            if (stremioRes.resolvedImdbId && !full.imdbId) {
-              setDetailed((prev) => (prev ? { ...prev, imdbId: stremioRes.resolvedImdbId } : prev));
-            }
+          account.settings.integrations.requireHttpsManifests,
+          {
+            globalEnabled: account.settings.integrations.nuvioPluginsEnabled !== false,
+            onProgress: (partialStreams, partialReport) => {
+              if (cancelled) return;
+              setNuvioStreams(partialStreams);
+              setDiscoveryReport(partialReport);
+              setLastNuvioDiscoveryReport(partialReport);
+            },
           }
-        })
-        .finally(() => {
-          if (!cancelled) setScanningStreams(false);
-        });
+        ).then((nuvioRes) => {
+          if (!cancelled) {
+            setNuvioStreams(nuvioRes.streams);
+            setDiscoveryReport(nuvioRes.report);
+            setLastNuvioDiscoveryReport(nuvioRes.report);
+          }
+          return nuvioRes;
+        }),
+      ]).finally(() => {
+        if (!cancelled) setScanningStreams(false);
+      });
     });
 
     return () => {
       cancelled = true;
     };
-  }, [selectedMedia?.id, selectedMedia?.mediaType, account?.id]);
+  }, [
+    selectedMedia?.id,
+    selectedMedia?.mediaType,
+    account?.id,
+    activeProfile?.id,
+    repoStateSignature,
+    rescanEpoch,
+    setLastNuvioDiscoveryReport,
+  ]);
 
   const activeItem =
     selectedMedia &&
@@ -123,18 +170,23 @@ export function MediaDetailModal() {
       ? detailed
       : selectedMedia;
 
-  const authorizedSources = useMemo(() => {
+  const stremioAndDemoSources = useMemo(() => {
     if (!activeItem || !account) return [];
     const demoSources = resolveAuthorizedStreamsForItem(
       activeItem.title,
       account.settings.integrations.sharedAddons
     );
-    return [...addonStreams, ...demoSources];
-  }, [activeItem, account, addonStreams]);
+    return [...stremioStreams, ...demoSources];
+  }, [activeItem, account, stremioStreams]);
 
-  const groupedProviders = useMemo(() => {
+  const authorizedSources = useMemo(
+    () => [...stremioAndDemoSources, ...nuvioStreams],
+    [stremioAndDemoSources, nuvioStreams]
+  );
+
+  const groupedStremioProviders = useMemo(() => {
     const map = new Map<string, StreamSource[]>();
-    for (const src of authorizedSources) {
+    for (const src of stremioAndDemoSources) {
       const list = map.get(src.providerName) || [];
       list.push(src);
       map.set(src.providerName, list);
@@ -143,20 +195,39 @@ export function MediaDetailModal() {
       providerName,
       streams,
     }));
-  }, [authorizedSources]);
+  }, [stremioAndDemoSources]);
+
+  const groupedNuvioProviders = useMemo(() => {
+    const map = new Map<string, StreamSource[]>();
+    for (const src of nuvioStreams) {
+      const list = map.get(src.providerName) || [];
+      list.push(src);
+      map.set(src.providerName, list);
+    }
+    return Array.from(map.entries()).map(([providerName, streams]) => ({
+      providerName,
+      streams,
+    }));
+  }, [nuvioStreams]);
 
   if (!selectedMedia || !account || !activeProfile || !activeItem) return null;
 
   const item = activeItem;
   const inList = isInMyList(item.id, item.mediaType);
   const watched = isWatched(item.id, item.mediaType);
-  const playableAddonStreams = addonStreams.filter((s) => Boolean(s.url));
+  const playableAddonStreams = authorizedSources.filter((s) => Boolean(s.url));
   const existingProgress = activeProfile.continueWatching.find(
     (c) => c.mediaId === item.id && c.mediaType === item.mediaType
   );
 
-  const activeProviderGroup =
-    groupedProviders.find((g) => g.providerName === selectedProvider) || groupedProviders[0] || null;
+  const activeStremioGroup =
+    groupedStremioProviders.find((g) => g.providerName === selectedStremioProvider) ||
+    groupedStremioProviders[0] ||
+    null;
+  const activeNuvioGroup =
+    groupedNuvioProviders.find((g) => g.providerName === selectedNuvioProvider) ||
+    groupedNuvioProviders[0] ||
+    null;
 
   const handleSeasonSelect = async (seasonNum: number) => {
     setSelectedSeason(seasonNum);
@@ -423,35 +494,180 @@ export function MediaDetailModal() {
             )}
           </div>
 
-          {/* Streams Separated by Add-on */}
-          <div className="rounded-2xl border border-white/10 bg-[#09090B] p-4 space-y-3.5">
-            <div className="flex items-center justify-between gap-2">
+          {/* Streams Separated: Regular Stremio JSON Add-ons vs Sandboxed Nuvio Plugin Repositories */}
+          <div className="rounded-2xl border border-white/10 bg-[#09090B] p-4 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <ShieldCheck className="h-4 w-4 text-p9-accent" />
                 <h3 className="text-sm font-bold text-white">
                   {t('modal.streamsByAddon')} ({authorizedSources.length})
                 </h3>
               </div>
-              <span className="text-xs text-[#A1A1AA]">
-                {scanningStreams
-                  ? 'Scanning add-ons...'
-                  : item.imdbId
-                  ? `IMDb: ${item.imdbId}`
-                  : `${groupedProviders.length} add-on${groupedProviders.length === 1 ? '' : 's'}`}
-              </span>
+              <div className="flex flex-wrap items-center gap-2 text-xs text-[#A1A1AA]">
+                {scanningStreams && (
+                  <span className="inline-flex items-center gap-1 text-amber-300">
+                    <RefreshCw className="h-3 w-3 animate-spin" />
+                    Scanning...
+                  </span>
+                )}
+                <span>
+                  {discoveryReport
+                    ? `TMDB ${discoveryReport.resolvedTmdbId}${discoveryReport.resolvedImdbId ? ` • ${discoveryReport.resolvedImdbId}` : ''}`
+                    : item.imdbId
+                    ? `IMDb: ${item.imdbId}`
+                    : `ID: ${item.id}`}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setShowDiagnostics((s) => !s)}
+                  className={`tv-focusable inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-bold ${
+                    showDiagnostics
+                      ? 'border-p9-accent bg-p9-crimson/45 text-white'
+                      : 'border-white/15 bg-[#171116] text-zinc-200 hover:border-p9-accent'
+                  }`}
+                >
+                  <Activity className="h-3 w-3 text-p9-accent" />
+                  <span>
+                    Diagnostics{discoveryReport ? ` (${discoveryReport.providers.length})` : ''}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setRescanEpoch((n) => n + 1)}
+                  className="tv-focusable inline-flex items-center gap-1 rounded-lg border border-white/15 bg-[#171116] px-2.5 py-1 text-[11px] font-bold text-white hover:border-p9-accent"
+                >
+                  <RefreshCw className={`h-3 w-3 ${scanningStreams ? 'animate-spin' : ''}`} />
+                  <span>Rescan</span>
+                </button>
+              </div>
             </div>
 
-            {groupedProviders.length > 0 ? (
-              <>
-                {/* Clickable Add-on Selector Tabs (Each Add-on Separate) */}
+            {/* Diagnostic Panel */}
+            {showDiagnostics && (
+              <div className="rounded-xl border border-p9-accent/40 bg-[#171116]/90 p-3.5 space-y-3 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="font-extrabold text-white">
+                    Plugin Stream Discovery Diagnostics
+                  </p>
+                  {discoveryReport && (
+                    <span className="font-mono text-[11px] text-[#A1A1AA]">
+                      {discoveryReport.mediaType.toUpperCase()} • TMDB #{discoveryReport.resolvedTmdbId}
+                      {discoveryReport.seasonNumber ? ` S${discoveryReport.seasonNumber}E${discoveryReport.episodeNumber}` : ''}
+                    </span>
+                  )}
+                </div>
+
+                {discoveryReport ? (
+                  <>
+                    <div className="grid gap-2 sm:grid-cols-4 text-[11px]">
+                      <div className="rounded-lg border border-white/10 bg-[#09090B] px-2.5 py-2">
+                        <span className="text-[#A1A1AA]">Global Toggle:</span>{' '}
+                        <strong className={discoveryReport.globalEnabled ? 'text-emerald-300' : 'text-amber-300'}>
+                          {discoveryReport.globalEnabled ? 'Enabled' : 'Disabled'}
+                        </strong>
+                      </div>
+                      <div className="rounded-lg border border-white/10 bg-[#09090B] px-2.5 py-2">
+                        <span className="text-[#A1A1AA]">Active Repos:</span>{' '}
+                        <strong className="text-white">{discoveryReport.activeRepoCount}</strong>
+                      </div>
+                      <div className="rounded-lg border border-white/10 bg-[#09090B] px-2.5 py-2">
+                        <span className="text-[#A1A1AA]">Providers Run:</span>{' '}
+                        <strong className="text-white">{discoveryReport.providers.length}</strong>
+                      </div>
+                      <div className="rounded-lg border border-white/10 bg-[#09090B] px-2.5 py-2">
+                        <span className="text-[#A1A1AA]">Plugin Results:</span>{' '}
+                        <strong className="text-emerald-300">{discoveryReport.totalStreamsReturned}</strong>
+                      </div>
+                    </div>
+
+                    {discoveryReport.providers.length === 0 ? (
+                      <p className="text-[11px] text-amber-200">
+                        {!discoveryReport.globalEnabled
+                          ? 'Global Nuvio sandbox plugins toggle is OFF in Content & Discovery → Add-ons.'
+                          : discoveryReport.activeRepoCount === 0
+                          ? 'No consented & enabled Nuvio repository is active for this account.'
+                          : 'No enabled provider inside your Nuvio repositories supports this media type.'}
+                      </p>
+                    ) : (
+                      <div className="max-h-56 space-y-1.5 overflow-y-auto pr-1">
+                        {discoveryReport.providers.map((diag) => (
+                          <div
+                            key={`${diag.repositoryId}-${diag.providerId}`}
+                            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/10 bg-[#09090B] px-3 py-2 text-[11px]"
+                          >
+                            <div className="min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="font-bold text-white">{diag.providerName}</span>
+                                <span className="rounded bg-white/5 px-1.5 py-0.5 text-[10px] text-[#A1A1AA]">
+                                  {diag.repositoryName}
+                                </span>
+                                {diag.durationMs > 0 && (
+                                  <span className="font-mono text-[10px] text-zinc-500">
+                                    {diag.durationMs}ms
+                                  </span>
+                                )}
+                              </div>
+                              {diag.error && (
+                                <p className="mt-0.5 truncate text-[10px] text-amber-300">
+                                  {diag.error}
+                                </p>
+                              )}
+                              {diag.httpTrace.length > 0 && (
+                                <p className="mt-0.5 truncate font-mono text-[10px] text-zinc-500">
+                                  HTTP:{' '}
+                                  {diag.httpTrace
+                                    .slice(0, 4)
+                                    .map((h) => `${h.host}(${h.status || 'ERR'})`)
+                                    .join(' → ')}
+                                </p>
+                              )}
+                            </div>
+                            <span
+                              className={`shrink-0 rounded-md px-2 py-0.5 text-[10px] font-bold uppercase ${
+                                diag.status === 'success'
+                                  ? 'bg-emerald-500/20 text-emerald-300'
+                                  : diag.status === 'running'
+                                  ? 'bg-sky-500/20 text-sky-300'
+                                  : diag.status === 'timeout' || diag.status === 'error'
+                                  ? 'bg-red-500/20 text-red-300'
+                                  : 'bg-white/10 text-[#A1A1AA]'
+                              }`}
+                            >
+                              {diag.status === 'success'
+                                ? `${diag.sanitizedCount} stream${diag.sanitizedCount === 1 ? '' : 's'}`
+                                : diag.status === 'running'
+                                ? 'Running...'
+                                : diag.status === 'empty'
+                                ? '0 streams'
+                                : diag.status}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <p className="text-[11px] text-[#A1A1AA]">
+                    Preparing diagnostic report...
+                  </p>
+                )}
+              </div>
+            )}
+
+            {/* Section 1: Regular Stremio HTTPS JSON Add-ons */}
+            {groupedStremioProviders.length > 0 && (
+              <div className="space-y-2.5">
+                <p className="text-[11px] font-bold uppercase tracking-wider text-[#A1A1AA]">
+                  Stremio HTTPS JSON Add-ons ({stremioAndDemoSources.length})
+                </p>
                 <div className="flex flex-wrap gap-2">
-                  {groupedProviders.map((group) => {
-                    const isSelected = activeProviderGroup?.providerName === group.providerName;
+                  {groupedStremioProviders.map((group) => {
+                    const isSelected = activeStremioGroup?.providerName === group.providerName;
                     return (
                       <button
                         key={group.providerName}
                         type="button"
-                        onClick={() => setSelectedProvider(group.providerName)}
+                        onClick={() => setSelectedStremioProvider(group.providerName)}
                         className={`tv-focusable inline-flex items-center gap-2 rounded-xl border px-3.5 py-2 text-xs font-bold transition-colors ${
                           isSelected
                             ? 'border-p9-accent bg-p9-accent text-white shadow-sm'
@@ -471,10 +687,9 @@ export function MediaDetailModal() {
                   })}
                 </div>
 
-                {/* Only the Selected Add-on's Streams */}
-                {activeProviderGroup && (
+                {activeStremioGroup && (
                   <div className="grid gap-2 sm:grid-cols-2">
-                    {activeProviderGroup.streams.map((src) => (
+                    {activeStremioGroup.streams.map((src) => (
                       <button
                         key={src.id}
                         type="button"
@@ -493,12 +708,14 @@ export function MediaDetailModal() {
                         <div className="min-w-0">
                           <p className="truncate text-xs font-bold text-white">{src.label}</p>
                           <p className="mt-0.5 truncate text-[11px] text-[#A1A1AA]">
+                            <span className="font-semibold text-zinc-200">{src.providerName}</span>
+                            {' • '}
                             {src.streamKind === 'external'
                               ? 'External Link'
                               : src.streamKind === 'hls'
                               ? 'HLS Stream'
                               : src.verified
-                              ? 'Verified Add-on'
+                              ? 'Verified JSON Add-on'
                               : 'Direct HTTPS Stream'}
                           </p>
                         </div>
@@ -509,14 +726,86 @@ export function MediaDetailModal() {
                     ))}
                   </div>
                 )}
-              </>
-            ) : (
+              </div>
+            )}
+
+            {/* Section 2: Sandboxed Nuvio Plugin Repositories (Completely Separate from JSON Add-ons) */}
+            {groupedNuvioProviders.length > 0 && (
+              <div className="space-y-2.5 border-t border-white/10 pt-3.5">
+                <p className="text-[11px] font-bold uppercase tracking-wider text-emerald-300">
+                  Sandboxed Nuvio Plugin Repositories ({nuvioStreams.length})
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  {groupedNuvioProviders.map((group) => {
+                    const isSelected = activeNuvioGroup?.providerName === group.providerName;
+                    return (
+                      <button
+                        key={group.providerName}
+                        type="button"
+                        onClick={() => setSelectedNuvioProvider(group.providerName)}
+                        className={`tv-focusable inline-flex items-center gap-2 rounded-xl border px-3.5 py-2 text-xs font-bold transition-colors ${
+                          isSelected
+                            ? 'border-emerald-400 bg-emerald-600 text-white shadow-sm'
+                            : 'border-white/10 bg-[#171116] text-[#A1A1AA] hover:border-emerald-400/60 hover:text-white'
+                        }`}
+                      >
+                        <span>{group.providerName}</span>
+                        <span
+                          className={`rounded-md px-1.5 py-0.5 text-[10px] ${
+                            isSelected ? 'bg-black/25 text-white' : 'bg-[#09090B] text-white'
+                          }`}
+                        >
+                          {group.streams.length}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {activeNuvioGroup && (
+                  <div className="grid gap-2 sm:grid-cols-2">
+                    {activeNuvioGroup.streams.map((src) => (
+                      <button
+                        key={src.id}
+                        type="button"
+                        onClick={() => {
+                          if (src.url) {
+                            startPlayback(
+                              { ...item, authorizedStreams: playableAddonStreams },
+                              { preferredSourceId: src.id }
+                            );
+                          }
+                        }}
+                        className="tv-focusable flex items-center justify-between rounded-xl border border-emerald-500/25 bg-[#171116] p-3 text-left hover:border-emerald-400"
+                      >
+                        <div className="min-w-0">
+                          <p className="truncate text-xs font-bold text-white">{src.label}</p>
+                          <p className="mt-0.5 truncate text-[11px] text-[#A1A1AA]">
+                            <span className="font-semibold text-emerald-300">
+                              {src.pluginName || src.providerName}
+                            </span>
+                            {src.repositoryName ? ` • ${src.repositoryName}` : ''}
+                            {' • '}
+                            {src.streamKind === 'hls' ? 'HLS Sandbox Stream' : 'Direct HTTPS'}
+                          </p>
+                        </div>
+                        <span className="ml-2 shrink-0 rounded-md bg-emerald-500/20 border border-emerald-400/30 px-2 py-0.5 text-[11px] font-bold text-emerald-200">
+                          {src.quality}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {authorizedSources.length === 0 && (
               <div className="flex items-start gap-2.5 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-200">
                 <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
                 <span>
                   {scanningStreams
-                    ? 'Querying installed add-ons for streams...'
-                    : 'No enabled add-on returned streams for this title. Check Content & Discovery → Add-ons.'}
+                    ? 'Querying Stremio JSON add-ons and sandboxed Nuvio plugin providers...'
+                    : 'No enabled add-on or Nuvio provider returned streams for this title yet. Tap Diagnostics above to inspect every provider run.'}
                 </span>
               </div>
             )}
@@ -659,7 +948,7 @@ export function MediaDetailModal() {
                       key={ep.id}
                       type="button"
                       onClick={async () => {
-                        const [epRes, nuvioEpStreams] = await Promise.all([
+                        const [epRes, nuvioEpRes] = await Promise.all([
                           fetchStremioAddonStreams(
                             item,
                             account.settings.integrations.sharedAddons,
@@ -671,10 +960,14 @@ export function MediaDetailModal() {
                             account.settings.integrations.repositories,
                             ep.seasonNumber,
                             ep.episodeNumber,
-                            account.settings.integrations.requireHttpsManifests
+                            account.settings.integrations.requireHttpsManifests,
+                            {
+                              globalEnabled: account.settings.integrations.nuvioPluginsEnabled !== false,
+                            }
                           ),
                         ]);
-                        const epPlayable = [...epRes.streams, ...nuvioEpStreams].filter((s) =>
+                        setLastNuvioDiscoveryReport(nuvioEpRes.report);
+                        const epPlayable = [...epRes.streams, ...nuvioEpRes.streams].filter((s) =>
                           Boolean(s.url)
                         );
                         startPlayback(

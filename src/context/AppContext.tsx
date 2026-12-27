@@ -87,6 +87,7 @@ import type {
   ContinueWatchingItem,
   MainTab,
   MediaItem,
+  NuvioDiscoveryReport,
   PluginRepository,
   Profile,
   SelectedActorProfile,
@@ -249,6 +250,9 @@ interface AppContextValue {
   grantRepositoryConsent: (repoId: string) => void;
   toggleRepositoryEnabled: (repoId: string) => void;
   toggleRepoPluginEnabled: (repoId: string, manifestUrl: string) => void;
+  toggleGlobalNuvioPlugins: (enabled: boolean) => void;
+  lastNuvioDiscoveryReport: NuvioDiscoveryReport | null;
+  setLastNuvioDiscoveryReport: (report: NuvioDiscoveryReport | null) => void;
   exportSyncBundle: () => string;
   importSyncBundle: (raw: string) => { ok: boolean; message: string };
 
@@ -318,6 +322,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [isProfileSwitcherOpen, setProfileSwitcherOpen] = useState(false);
   const [pendingPinProfile, setPendingPinProfile] = useState<Profile | null>(null);
   const [selectedMedia, setSelectedMedia] = useState<MediaItem | null>(null);
+  const [lastNuvioDiscoveryReport, setLastNuvioDiscoveryReport] =
+    useState<NuvioDiscoveryReport | null>(null);
   const [selectedActor, setSelectedActor] = useState<SelectedActorProfile | null>(null);
   const [playbackSession, setPlaybackSession] = useState<ActivePlaybackSession | null>(null);
   const [watchParty, setWatchParty] = useState<WatchPartyRoom | null>(null);
@@ -1924,6 +1930,21 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [account, activeProfile, updateSettings]
   );
 
+  const toggleGlobalNuvioPlugins = useCallback(
+    (enabled: boolean) => {
+      if (!account || !activeProfile?.isMain) return;
+      updateSettings('integrations', { nuvioPluginsEnabled: enabled });
+      pushToast({
+        title: enabled ? 'Sandboxed Nuvio Plugins Enabled' : 'Sandboxed Nuvio Plugins Disabled',
+        description: enabled
+          ? 'Enabled repositories will contribute on-demand streams across profiles.'
+          : 'Global plugin execution paused across all profiles.',
+        variant: 'info',
+      });
+    },
+    [account, activeProfile, updateSettings, pushToast]
+  );
+
   const exportSyncBundle = useCallback(() => {
     if (!account) return '';
     return encodeCrossDeviceSyncCode({
@@ -2429,6 +2450,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     grantRepositoryConsent,
     toggleRepositoryEnabled,
     toggleRepoPluginEnabled,
+    toggleGlobalNuvioPlugins,
+    lastNuvioDiscoveryReport,
+    setLastNuvioDiscoveryReport,
     exportSyncBundle,
     importSyncBundle,
     homeCatalog,

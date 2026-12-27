@@ -5,6 +5,8 @@ import type {
   AddonManifest,
   AddonPermission,
   MediaType,
+  NuvioDiscoveryReport,
+  NuvioProviderDiagnostic,
   PluginRepository,
   RepoPluginEntry,
   StreamSource,
@@ -626,6 +628,8 @@ export async function fetchStremioAddonStreams(
               streamKind: isHls ? 'hls' : 'direct',
               mimeType: isHls ? 'application/x-mpegURL' : undefined,
               providerName: addon.manifest.name,
+              sourceCategory: 'stremio-json',
+              pluginName: addon.manifest.name,
               verified: addon.manifest.verifiedPublisher,
               subtitles: embeddedSubs.length > 0 ? embeddedSubs : undefined,
             });
@@ -638,6 +642,8 @@ export async function fetchStremioAddonStreams(
               externalUrl,
               streamKind: 'external',
               providerName: addon.manifest.name,
+              sourceCategory: 'stremio-json',
+              pluginName: addon.manifest.name,
               verified: addon.manifest.verifiedPublisher,
               subtitles: embeddedSubs.length > 0 ? embeddedSubs : undefined,
             });
@@ -650,6 +656,8 @@ export async function fetchStremioAddonStreams(
               externalUrl: `https://www.youtube.com/watch?v=${ytId}`,
               streamKind: 'external',
               providerName: addon.manifest.name,
+              sourceCategory: 'stremio-json',
+              pluginName: addon.manifest.name,
               verified: addon.manifest.verifiedPublisher,
               subtitles: embeddedSubs.length > 0 ? embeddedSubs : undefined,
             });
@@ -1273,6 +1281,69 @@ export async function fetchPluginRepository(
 }
 
 const nuvioSourceCache = new Map<string, string>();
+const tmdbIdCache = new Map<string, string>();
+
+/**
+ * Resolves the authoritative numeric TMDB ID for any title (required by all Phisher/Yoru providers).
+ * Uses `item.id` directly when coming from live TMDB discovery, and resolves real `moviedb_id` via
+ * Stremio Cinemeta metadata for Hollywood Showcase (`isDemoFallback`) or IMDb/iTunes-seeded entries.
+ */
+export async function resolveTmdbIdForMedia(item: {
+  id: number;
+  title: string;
+  imdbId?: string;
+  mediaType: MediaType;
+  releaseYear?: string;
+  isDemoFallback?: boolean;
+}): Promise<{ tmdbId: string; imdbId?: string }> {
+  const imdbDigits = item.imdbId ? Number(item.imdbId.replace(/\D/g, '')) : NaN;
+  const looksLikeRealTmdbId =
+    !item.isDemoFallback &&
+    item.id > 0 &&
+    item.id < 5_000_000 &&
+    (Number.isNaN(imdbDigits) || item.id !== imdbDigits);
+
+  if (looksLikeRealTmdbId) {
+    return { tmdbId: String(item.id), imdbId: item.imdbId };
+  }
+
+  const cacheKey = `${item.mediaType}:${item.imdbId || item.id}:${item.title.toLowerCase()}`;
+  const cached = tmdbIdCache.get(cacheKey);
+  if (cached) {
+    return { tmdbId: cached, imdbId: item.imdbId };
+  }
+
+  const resolvedImdbId = await resolveImdbIdForMedia(item);
+  if (resolvedImdbId) {
+    const imdbCacheKey = `${item.mediaType}:${resolvedImdbId}`;
+    const cachedByImdb = tmdbIdCache.get(imdbCacheKey);
+    if (cachedByImdb) {
+      tmdbIdCache.set(cacheKey, cachedByImdb);
+      return { tmdbId: cachedByImdb, imdbId: resolvedImdbId };
+    }
+    try {
+      const stremioType = item.mediaType === 'tv' ? 'series' : 'movie';
+      const rawText = await smartFetchText(
+        `https://v3-cinemeta.strem.io/meta/${stremioType}/${encodeURIComponent(resolvedImdbId)}.json`,
+        6500
+      );
+      if (rawText) {
+        const parsed = JSON.parse(rawText) as { meta?: { moviedb_id?: unknown } };
+        const moviedbId = Number(parsed.meta?.moviedb_id);
+        if (Number.isFinite(moviedbId) && moviedbId > 0) {
+          const idStr = String(moviedbId);
+          tmdbIdCache.set(cacheKey, idStr);
+          tmdbIdCache.set(imdbCacheKey, idStr);
+          return { tmdbId: idStr, imdbId: resolvedImdbId };
+        }
+      }
+    } catch {
+      // Fall back to existing ID below
+    }
+  }
+
+  return { tmdbId: String(item.id), imdbId: resolvedImdbId };
+}
 
 /**
  * Validates and sanitizes an untrusted stream object returned from the QuickJS Nuvio sandbox.
@@ -1281,7 +1352,8 @@ const nuvioSourceCache = new Map<string, string>();
 export function sanitizeNuvioStreamCandidate(
   raw: Record<string, unknown>,
   providerLabel: string,
-  requireHttps = true
+  requireHttps = true,
+  repositoryName?: string
 ): StreamSource | null {
   const rawUrl = String(raw.url || raw.link || raw.file || '').trim();
   if (!rawUrl || rawUrl.length > 2048) return null;
@@ -1334,7 +1406,9 @@ export function sanitizeNuvioStreamCandidate(
     : 'Auto';
 
   const cleanHeaders = sanitizePluginRequestHeaders(raw.headers);
-  const isHls = /\.m3u8(\?|$)/i.test(parsed.pathname + parsed.search) || String(raw.type || '').toLowerCase() === 'hls';
+  const isHls =
+    /\.m3u8(\?|$)/i.test(parsed.pathname + parsed.search) ||
+    String(raw.type || '').toLowerCase() === 'hls';
 
   const subs: SubtitleTrack[] = Array.isArray(raw.subtitles)
     ? (raw.subtitles as Array<Record<string, unknown>>)
@@ -1351,6 +1425,10 @@ export function sanitizeNuvioStreamCandidate(
         })
     : [];
 
+  const displayProvider = repositoryName
+    ? `${providerLabel} (${repositoryName})`
+    : `${providerLabel} (Nuvio Sandbox)`;
+
   return {
     id: `nuvio-${providerLabel.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${Math.random()
       .toString(36)
@@ -1360,7 +1438,10 @@ export function sanitizeNuvioStreamCandidate(
     url: parsed.toString(),
     streamKind: isHls ? 'hls' : 'direct',
     mimeType: isHls ? 'application/x-mpegURL' : undefined,
-    providerName: `${providerLabel} (Nuvio Sandbox)`,
+    providerName: displayProvider,
+    sourceCategory: 'nuvio-plugin',
+    repositoryName,
+    pluginName: providerLabel,
     verified: false,
     headers: Object.keys(cleanHeaders).length > 0 ? cleanHeaders : undefined,
     subtitles: subs.length > 0 ? subs : undefined,
@@ -1370,67 +1451,177 @@ export function sanitizeNuvioStreamCandidate(
 /**
  * Executes enabled, explicitly consented Nuvio JS-scraper providers ON DEMAND inside
  * P9TV's Double-Isolated QuickJS WASM + opaque iframe sandbox. Never executes in background.
+ * Returns sanitized streams and full per-provider execution diagnostics.
  */
 export async function fetchNuvioRepositoryStreams(
-  item: { id: number; title: string; mediaType: MediaType },
+  item: {
+    id: number;
+    title: string;
+    imdbId?: string;
+    mediaType: MediaType;
+    releaseYear?: string;
+    isDemoFallback?: boolean;
+  },
   repositories: PluginRepository[] | undefined,
   seasonNumber?: number,
   episodeNumber?: number,
-  requireHttps = true
-): Promise<StreamSource[]> {
+  requireHttps = true,
+  options?: {
+    globalEnabled?: boolean;
+    onProgress?: (streams: StreamSource[], report: NuvioDiscoveryReport) => void;
+  }
+): Promise<{ streams: StreamSource[]; report: NuvioDiscoveryReport }> {
+  const globalEnabled = options?.globalEnabled !== false;
+  const activeRepos = (repositories || []).filter(
+    (r) => r.kind === 'nuvio-js' && Boolean(r.consentGranted) && Boolean(r.enabled)
+  );
+
   const activeProviders: Array<{ repo: PluginRepository; plug: RepoPluginEntry }> = [];
-  for (const repo of repositories || []) {
-    if (repo.kind !== 'nuvio-js' || !repo.consentGranted || !repo.enabled) continue;
-    for (const plug of repo.plugins) {
-      if (plug.kind !== 'nuvio-js' || plug.enabled === false) continue;
-      if (plug.supportedTypes && !plug.supportedTypes.includes(item.mediaType)) continue;
-      activeProviders.push({ repo, plug });
+  if (globalEnabled) {
+    for (const repo of activeRepos) {
+      for (const plug of repo.plugins) {
+        if (plug.kind !== 'nuvio-js' || plug.enabled === false) continue;
+        if (plug.supportedTypes && !plug.supportedTypes.includes(item.mediaType)) continue;
+        activeProviders.push({ repo, plug });
+      }
     }
   }
 
-  if (activeProviders.length === 0) return [];
+  const { tmdbId: resolvedTmdbId, imdbId: resolvedImdbId } =
+    activeProviders.length > 0
+      ? await resolveTmdbIdForMedia(item)
+      : { tmdbId: String(item.id), imdbId: item.imdbId };
 
-  // Run in bounded batches of 3 on demand so Android TV / phones never spike memory
-  const limited = activeProviders.slice(0, 9);
+  const providerStates: NuvioProviderDiagnostic[] = activeProviders.map(({ repo, plug }) => ({
+    providerId: plug.id,
+    providerName: plug.name,
+    repositoryId: repo.id,
+    repositoryName: repo.name,
+    status: 'running',
+    durationMs: 0,
+    rawCount: 0,
+    sanitizedCount: 0,
+    httpTrace: [],
+  }));
+
   const collected: StreamSource[] = [];
+  const makeReport = (): NuvioDiscoveryReport => ({
+    timestamp: Date.now(),
+    mediaTitle: item.title,
+    mediaType: item.mediaType,
+    inputId: item.id,
+    resolvedTmdbId,
+    resolvedImdbId,
+    seasonNumber: item.mediaType === 'tv' ? seasonNumber ?? 1 : undefined,
+    episodeNumber: item.mediaType === 'tv' ? episodeNumber ?? 1 : undefined,
+    globalEnabled,
+    activeRepoCount: activeRepos.length,
+    activeProviderCount: activeProviders.length,
+    totalStreamsReturned: collected.length,
+    providers: providerStates.map((p) => ({ ...p })),
+  });
 
-  for (let i = 0; i < limited.length; i += 3) {
-    const batch = limited.slice(i, i + 3);
-    await Promise.all(
-      batch.map(async ({ plug }) => {
-        try {
-          let code = nuvioSourceCache.get(plug.manifestUrl);
-          if (!code) {
-            const res = await executeHardenedPluginHttp({
-              url: plug.manifestUrl,
-              method: 'GET',
-              headers: { Accept: 'application/javascript, text/plain, */*' },
-            });
-            if (!res.ok || !res.body || res.body.length > PLUGIN_MAX_SCRIPT_BYTES) return;
-            code = res.body;
-            nuvioSourceCache.set(plug.manifestUrl, code);
-          }
-
-          const out = await runNuvioProviderInSandbox({
-            code,
-            tmdbId: String(item.id),
-            mediaType: item.mediaType,
-            season: item.mediaType === 'tv' ? seasonNumber ?? 1 : null,
-            episode: item.mediaType === 'tv' ? episodeNumber ?? 1 : null,
-          });
-
-          for (const rawRow of out.streams.slice(0, 30)) {
-            const sanitized = sanitizeNuvioStreamCandidate(rawRow, plug.name, requireHttps);
-            if (sanitized) collected.push(sanitized);
-          }
-        } catch {
-          // Isolate per-provider failures cleanly without affecting P9TV or other add-ons
-        }
-      })
-    );
+  if (activeProviders.length === 0) {
+    const emptyReport = makeReport();
+    options?.onProgress?.([], emptyReport);
+    return { streams: [], report: emptyReport };
   }
 
-  return collected;
+  options?.onProgress?.([], makeReport());
+
+  // Concurrency pool of 5 runs all enabled providers swiftly while keeping memory bounded
+  let cursor = 0;
+  const runWorker = async () => {
+    while (cursor < activeProviders.length) {
+      const idx = cursor++;
+      const { repo, plug } = activeProviders[idx];
+      const diag = providerStates[idx];
+      const started = Date.now();
+      try {
+        let code = nuvioSourceCache.get(plug.manifestUrl);
+        if (!code) {
+          const res = await executeHardenedPluginHttp({
+            url: plug.manifestUrl,
+            method: 'GET',
+            headers: { Accept: 'application/javascript, text/plain, */*' },
+          });
+          if (!res.ok || !res.body) {
+            diag.status = 'error';
+            diag.durationMs = Date.now() - started;
+            diag.error = res.error || `Failed to fetch provider script (HTTP ${res.status})`;
+            options?.onProgress?.([...collected], makeReport());
+            continue;
+          }
+          if (res.body.length > PLUGIN_MAX_SCRIPT_BYTES) {
+            diag.status = 'error';
+            diag.durationMs = Date.now() - started;
+            diag.error = `Blocked: Provider script exceeds ${Math.round(
+              PLUGIN_MAX_SCRIPT_BYTES / 1024
+            )} KiB limit.`;
+            options?.onProgress?.([...collected], makeReport());
+            continue;
+          }
+          code = res.body;
+          nuvioSourceCache.set(plug.manifestUrl, code);
+        }
+
+        const out = await runNuvioProviderInSandbox({
+          code,
+          tmdbId: resolvedTmdbId,
+          mediaType: item.mediaType,
+          season: item.mediaType === 'tv' ? seasonNumber ?? 1 : null,
+          episode: item.mediaType === 'tv' ? episodeNumber ?? 1 : null,
+        });
+
+        diag.durationMs = Date.now() - started;
+        diag.httpTrace = out.httpTrace;
+        diag.rawCount = out.streams.length;
+
+        let addedForProvider = 0;
+        for (const rawRow of out.streams.slice(0, 35)) {
+          const sanitized = sanitizeNuvioStreamCandidate(
+            rawRow,
+            plug.name,
+            requireHttps,
+            repo.name
+          );
+          if (sanitized) {
+            collected.push(sanitized);
+            addedForProvider += 1;
+          }
+        }
+        diag.sanitizedCount = addedForProvider;
+
+        if (out.error) {
+          diag.status = /timed out|interrupted/i.test(out.error) ? 'timeout' : 'error';
+          diag.error = out.error;
+        } else if (addedForProvider > 0) {
+          diag.status = 'success';
+        } else {
+          diag.status = 'empty';
+          const failedHttp = out.httpTrace.find((t) => t.error || t.status >= 400 || t.status === 0);
+          if (failedHttp) {
+            diag.error = failedHttp.error
+              ? `${failedHttp.host}: ${failedHttp.error}`
+              : `${failedHttp.host}: HTTP ${failedHttp.status}`;
+          }
+        }
+      } catch (err) {
+        diag.durationMs = Date.now() - started;
+        diag.status = 'error';
+        diag.error = err instanceof Error ? err.message : 'Unexpected provider error';
+      }
+
+      options?.onProgress?.([...collected], makeReport());
+    }
+  };
+
+  const workerCount = Math.min(5, activeProviders.length);
+  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+
+  const finalReport = makeReport();
+  options?.onProgress?.([...collected], finalReport);
+  return { streams: collected, report: finalReport };
 }
 
 export interface CrossDeviceSyncPayload {

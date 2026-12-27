@@ -59,6 +59,9 @@ export interface StreamSource {
   streamKind?: 'direct' | 'hls' | 'external';
   mimeType?: string;
   providerName: string;
+  sourceCategory?: 'stremio-json' | 'nuvio-plugin';
+  repositoryName?: string;
+  pluginName?: string;
   verified: boolean;
   isDemoPublicDomain?: boolean;
   audioTracks?: AudioTrack[];
@@ -262,8 +265,44 @@ export interface PluginRepository {
 export interface IntegrationsSettings {
   requireHttpsManifests: boolean;
   verifiedPublishersOnly: boolean;
+  nuvioPluginsEnabled?: boolean;
   sharedAddons: AddonInstallation[];
   repositories?: PluginRepository[];
+}
+
+export interface NuvioHttpTraceEntry {
+  host: string;
+  status: number;
+  error?: string;
+}
+
+export interface NuvioProviderDiagnostic {
+  providerId: string;
+  providerName: string;
+  repositoryId: string;
+  repositoryName: string;
+  status: 'running' | 'success' | 'empty' | 'error' | 'timeout';
+  durationMs: number;
+  rawCount: number;
+  sanitizedCount: number;
+  error?: string;
+  httpTrace: NuvioHttpTraceEntry[];
+}
+
+export interface NuvioDiscoveryReport {
+  timestamp: number;
+  mediaTitle: string;
+  mediaType: MediaType;
+  inputId: number;
+  resolvedTmdbId: string;
+  resolvedImdbId?: string;
+  seasonNumber?: number;
+  episodeNumber?: number;
+  globalEnabled: boolean;
+  activeRepoCount: number;
+  activeProviderCount: number;
+  totalStreamsReturned: number;
+  providers: NuvioProviderDiagnostic[];
 }
 
 export interface TrackingSettings {
